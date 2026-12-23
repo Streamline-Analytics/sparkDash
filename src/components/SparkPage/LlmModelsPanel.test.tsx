@@ -6,6 +6,7 @@ const fetchLaunchers = vi.fn();
 const runLauncher = vi.fn();
 const reorderLaunchers = vi.fn();
 const fetchRuntimeControl = vi.fn();
+const readLauncherJob = vi.fn();
 vi.mock("../../api/client", () => ({
   fetchRuntimeControl: (...a: unknown[]) => fetchRuntimeControl(...a),
   startMacRuntime: vi.fn(),
@@ -16,7 +17,7 @@ vi.mock("../../api/client", () => ({
   removeLauncher: vi.fn(),
   addLauncher: vi.fn(),
   updateLauncher: vi.fn(),
-  readLauncherJob: vi.fn(() => new Promise(() => {})),
+  readLauncherJob: (...a: unknown[]) => readLauncherJob(...a),
   cancelLauncherJob: vi.fn(),
   // The Add-a-model dialog scans on open; keep it pending so the validation alert is the only one.
   discoverModels: vi.fn(() => new Promise(() => {})),
@@ -30,7 +31,7 @@ import { flush, render } from "../../testing/render";
 import { terminalText } from "../ui/LiveTerminal";
 import { LlmLauncherDialog, validateLauncherForm } from "./LlmLauncherDialog";
 import { addLauncher } from "../../api/client";
-import { formatElapsed, jobHeadline as localizedJobHeadline, jobTone, LlmModelsPanel } from "./LlmModelsPanel";
+import { attributeServing, formatElapsed, jobHeadline as localizedJobHeadline, jobTone, LlmModelsPanel } from "./LlmModelsPanel";
 
 const jobHeadline = (job: LauncherJob) => localizedJobHeadline(job, i18n.getFixedT("en", "hardware"));
 
@@ -75,6 +76,7 @@ describe("launcher job text", () => {
     expect(jobHeadline(job({ status: "failed", exitCode: 3 }))).toBe("GLM: start script failed (exit 3)");
     expect(jobHeadline(job({ action: "stop", status: "failed", exitCode: 1 }))).toBe("GLM: stop script failed (exit 1)");
     expect(jobHeadline(job({ status: "cancelled" }))).toBe("GLM: stopped watching");
+    expect(jobHeadline(job({ status: "detached" }))).toBe("GLM: stopped watching after 6 hours");
   });
 
   it("maps status to a tone", () => {
@@ -87,6 +89,76 @@ describe("launcher job text", () => {
     expect(formatElapsed(0)).toBe("0s");
     expect(formatElapsed(65_000)).toBe("1m 05s");
     expect(formatElapsed(3_725_000)).toBe("1h 02m");
+  });
+});
+
+describe("launcher job connection status", () => {
+  beforeEach(() => {
+    _resetLauncherCache();
+    fetchLaunchers.mockResolvedValue({
+      launchers: [{ id: "glm", name: "GLM", dir: "/m", startScript: "start.sh", stopScript: "stop.sh", port: 8000, notes: "" }],
+      job: job({}),
+      statuses: { glm: "running" },
+    });
+    readLauncherJob.mockReset();
+  });
+  afterEach(() => {
+    readLauncherJob.mockImplementation(() => new Promise(() => {}));
+  });
+
+  it("translates a gone job without presenting it as a retry", async () => {
+    const initialLocale = i18n.language;
+    readLauncherJob.mockRejectedValue(new Error("HTTP 404"));
+    try {
+      await setLocale("en");
+      const { container } = render(<LlmModelsPanel spark={makeSpark("s1")} />);
+      await flush();
+      expect(container.textContent).toContain("This job is no longer available. It may have been replaced by a newer job or the server restarted. Stopped tracking.");
+      expect(container.textContent).not.toContain("Retrying");
+      expect(container.textContent).not.toContain("after 6 hours");
+      await act(async () => { await setLocale("zh-CN"); });
+      expect(container.textContent).toContain("任务已失效，可能已被新任务替换或服务端已重启。已停止跟踪。");
+      expect(container.textContent).not.toContain("正在重试");
+      expect(container.querySelector(".sp-job__name")?.textContent).toBe("GLM 的输出");
+      expect(container.textContent).not.toContain("6 小时后");
+    } finally {
+      await act(async () => { await i18n.changeLanguage(initialLocale); });
+    }
+  });
+
+  it("shows a retry only for a temporary failure on a running job", async () => {
+    const initialLocale = i18n.language;
+    readLauncherJob.mockRejectedValue(new Error("HTTP 503"));
+    try {
+      await setLocale("zh-CN");
+      const { container } = render(<LlmModelsPanel spark={makeSpark("s1")} />);
+      await flush();
+      expect(container.textContent).toContain("与仪表盘服务端失去连接：HTTP 503。正在重试…");
+    } finally {
+      await act(async () => { await i18n.changeLanguage(initialLocale); });
+    }
+  });
+
+  it("keeps a completed job's failed initial read diagnostic without a retry label", async () => {
+    fetchLaunchers.mockResolvedValue({
+      launchers: [{ id: "glm", name: "GLM", dir: "/m", startScript: "start.sh", stopScript: "stop.sh", port: 8000, notes: "" }],
+      job: job({ status: "completed", finishedAt: 1 }),
+      statuses: { glm: "stopped" },
+    });
+    readLauncherJob.mockRejectedValue(new Error("HTTP 500"));
+    const initialLocale = i18n.language;
+    try {
+      await setLocale("en");
+      const { container } = render(<LlmModelsPanel spark={makeSpark("s1")} />);
+      await flush();
+      expect(container.textContent).toContain("Could not read job output: HTTP 500.");
+      expect(container.textContent).not.toContain("Retrying");
+      await act(async () => { await setLocale("zh-CN"); });
+      expect(container.textContent).toContain("无法读取任务输出：HTTP 500。");
+      expect(container.textContent).not.toContain("正在重试");
+    } finally {
+      await act(async () => { await i18n.changeLanguage(initialLocale); });
+    }
   });
 });
 
@@ -194,6 +266,97 @@ describe("starting a model while another one runs", () => {
     await flush();
     expect(runLauncher).toHaveBeenCalledTimes(1);
     expect(runLauncher).toHaveBeenCalledWith("s1", "a", "stop");
+  });
+});
+
+describe("which card is serving", () => {
+  const launcher = (id: string, name: string, port: number | null = 8000) => ({ id, name, dir: "/m", startScript: "start.sh", stopScript: "stop.sh", port, notes: "" });
+  const live = (...ports: number[]) => (p: number) => ports.includes(p);
+
+  describe("attributeServing", () => {
+    const three = [launcher("a", "A"), launcher("b", "B"), launcher("c", "C")];
+
+    it("gives a shared live port to the running card only", () => {
+      const r = attributeServing(three, { a: "stopped", b: "stopped", c: "running" }, live(8000));
+      expect([...r.serving]).toEqual(["c"]);
+      expect(r.unclaimedPorts).toEqual([]);
+    });
+
+    it("leaves a shared live port unclaimed when no card is running", () => {
+      const r = attributeServing(three, { a: "stopped", b: "stopped", c: "stopped" }, live(8000));
+      expect([...r.serving]).toEqual([]);
+      expect(r.unclaimedPorts).toEqual([8000]);
+      expect(attributeServing(three, {}, live(8000)).unclaimedPorts).toEqual([8000]);
+    });
+
+    it("keeps a launcher alone on its port serving whatever its status (a model started elsewhere)", () => {
+      const r = attributeServing([launcher("a", "A")], { a: "stopped" }, live(8000));
+      expect([...r.serving]).toEqual(["a"]);
+      expect(r.unclaimedPorts).toEqual([]);
+    });
+
+    it("says nothing about a port that is not answering", () => {
+      const r = attributeServing(three, { a: "running", b: "stopped", c: "stopped" }, live());
+      expect([...r.serving]).toEqual([]);
+      expect(r.unclaimedPorts).toEqual([]);
+    });
+
+    it("decides each port on its own and ignores launchers without a port", () => {
+      const list = [launcher("a", "A", 8000), launcher("b", "B", 8000), launcher("c", "C", 9000), launcher("d", "D", null)];
+      const r = attributeServing(list, { a: "running", b: "stopped", c: "stopped", d: "running" }, live(8000, 9000));
+      expect([...r.serving].sort()).toEqual(["a", "c"]);
+      expect(r.unclaimedPorts).toEqual([]);
+    });
+  });
+
+  describe("the panel", () => {
+    const spark = () => ({ ...makeSpark("s1"), llmPorts: [8000] });
+    const cards = (root: HTMLElement) =>
+      [...root.querySelectorAll(".sp-launch")].map((li) => ({
+        name: li.querySelector(".sp-launch__title b")?.textContent,
+        tag: li.querySelector(".sp-launch__title .tag")?.textContent ?? null,
+        text: li.textContent ?? "",
+      }));
+    const open = async (launchers: ReturnType<typeof launcher>[], statuses: Record<string, string>) => {
+      _resetLauncherCache();
+      fetchLaunchers.mockResolvedValue({ launchers, job: null, statuses });
+      const { container } = render(<LlmModelsPanel spark={spark()} />);
+      await flush();
+      return container;
+    };
+    const trio = [launcher("a", "Alpha"), launcher("b", "Beta"), launcher("c", "Gamma")];
+
+    it("shows Serving and the live model on the running card; the others are plain", async () => {
+      const container = await open(trio, { a: "stopped", b: "stopped", c: "running" });
+      const [a, b, c] = cards(container);
+      expect(c.text).toContain("Serving :8000");
+      expect(c.text).toContain("fixture-model");
+      for (const other of [a, b]) {
+        expect(other.text).not.toContain("Serving");
+        expect(other.text).not.toContain("fixture-model");
+        expect(other.tag).toBe("Stopped");
+      }
+      expect(container.querySelector(".sp-models__hint")).toBeNull();
+    });
+
+    it("shows the live port once above the list when no card can claim it", async () => {
+      const container = await open(trio, { a: "stopped", b: "stopped", c: "stopped" });
+      for (const card of cards(container)) {
+        expect(card.text).not.toContain("Serving");
+        expect(card.text).not.toContain("fixture-model");
+        expect(card.tag).toBeNull();
+      }
+      const hints = container.querySelectorAll(".sp-models__hint");
+      expect(hints).toHaveLength(1);
+      expect(hints[0].textContent).toBe("Serving :8000 \u00b7 fixture-model");
+      expect(hints[0].getAttribute("title")).toContain("cannot tell which one");
+    });
+
+    it("keeps Serving on a launcher that is alone on its port", async () => {
+      const container = await open([launcher("a", "Alpha")], { a: "stopped" });
+      expect(cards(container)[0].text).toContain("Serving :8000");
+      expect(container.querySelector(".sp-models__hint")).toBeNull();
+    });
   });
 });
 

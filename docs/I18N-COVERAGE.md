@@ -1,6 +1,14 @@
 # UI localization coverage
 
+## Proposed JSON training-report page
+
+The optional JSON training-report slice adds a `training` namespace and gated navigation labels in English and Simplified Chinese. Its one page covers report availability, stage states, reported counters/ETA, empty/error feedback and truncation. Worker-provided experiment/model names, metric labels, units and diagnostic text remain data. This entry describes the proposed slice; it does not mark the broader training-module feature request as merged.
+
 **Snapshot baseline:** `main` at `7c2b9638b025cd39fb43f95c225de62980f130ee` on 2026-11-03. This is an inventory and update checklist, not a completion metric: passing tests or a successful build do not establish that a page is localized.
+
+## Traditional Chinese locale (2026-11-24, rebased 2026-12-12)
+
+Adds `src/locales/zh-TW/` catalogs for all 18 namespaces, aligned with the English key and interpolation sets, including the `training` and `serverMessages` namespaces, the keys that landed with the Simplified Chinese slices, and the later NAS drive/RAID/SMART/UPS monitoring, LLM servers and update-notice keys. The loader, language selector and i18n tests are wired for `zh-TW`, and `zh-TW`, `zh-Hant`, `zh-HK` and `zh-MO` browser tags now resolve to the Traditional Chinese locale instead of falling back to English. The language note is in the CHANGELOG `[Unreleased]` section rather than the README release notes. Translating the full README remains a separate follow-up PR.
 
 ## API Keys follow-up (2026-11-11)
 
@@ -415,6 +423,8 @@ The pending Overview PR #316 also includes shared VRAM tooltips, health-chip con
 ## Server-authored display messages
 
 Status: **Pending [#325](https://github.com/MiaAI-Lab/sparkDash/pull/325)**. Optional API descriptors cover known top-level responses; nested batch entries retain their original text. Health titles/hints and bounded known details are translated; unknown details stay raw. Activity summaries can render descriptors while expanded messages/data preserve the original. Power feedback retains descriptors in state so changing language does not repeat the action. Other API consumers keep their original raw-error display until explicitly wired; this batch does not claim arbitrary server text is translated.
+
+The rebased slice uses the existing `overview` translations for GPU thermal findings, including snapshots without descriptors. Evaluator-generated warnings and critical findings are tested in the Spark detail banner and Overview tooltip. The `serverMessages` namespace supplies the other descriptor translations. See the [server message format](../server/i18n/README.md) for bounds and fallback behavior.
 
 ## Per-page acceptance and update checklist
 

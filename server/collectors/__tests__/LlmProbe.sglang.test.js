@@ -550,6 +550,48 @@ test("_applySglangMetrics: prefill = cached + computed, not prompt totals", () =
   assert.equal(probe.cachedPrefillTps, 0);
 });
 
+test("_applySglangMetrics: lifetime cached total is the per-request counter, summed over its disjoint sources", () => {
+  const probe = new LlmProbe({ lanIp: "10.0.0.1" }, 30000);
+  // #448: the scheduler's prefill_cache can run below the per-request cached count,
+  // so prompt − prefill_cache over-states computed tokens in Token totals / Cost compare.
+  const body = (cachedDevice, cachedHost, prefillCache, prefillCompute) =>
+    [
+      "sglang:generation_tokens_total 30",
+      "sglang:prompt_tokens_total 10000",
+      `sglang:cached_tokens_total{model_name="m",cache_source="device"} ${cachedDevice}`,
+      `sglang:cached_tokens_total{model_name="m",cache_source="host"} ${cachedHost}`,
+      `sglang:realtime_tokens_total{mode="prefill_compute"} ${prefillCompute}`,
+      `sglang:realtime_tokens_total{mode="prefill_cache"} ${prefillCache}`,
+      "sglang:num_running_reqs 1",
+    ].join("\n") + "\n";
+  probe._applySglangMetrics(body(9500, 400, 9300, 100), 2);
+  // 9500 + 400: device/host/storage split one request's prefix, they are not nested layers
+  assert.equal(probe.totalCachedTokens, 9900);
+  assert.equal(probe.totalPromptTokens, 10000);
+
+  probe._applySglangMetrics(body(9700, 400, 9400, 160), 2);
+  assert.equal(probe.totalCachedTokens, 10100);
+  // live split rates keep following the scheduler's per-mode counters
+  assert.equal(probe.cachedPrefillTps, 50); // (9400-9300)/2
+  assert.equal(probe.uncachedPrefillTps, 30); // (160-100)/2
+});
+
+test("_applySglangMetrics: cached total reads a build's cache_source=\"total\" series too", () => {
+  const probe = new LlmProbe({ lanIp: "10.0.0.1" }, 30000);
+  probe._applySglangMetrics(
+    [
+      "sglang:generation_tokens_total 10",
+      "sglang:prompt_tokens_total 1000",
+      'sglang:cached_tokens_total{cache_source="total"} 700',
+      'sglang:realtime_tokens_total{mode="prefill_compute"} 300',
+      'sglang:realtime_tokens_total{mode="prefill_cache"} 650',
+      "sglang:num_running_reqs 0",
+    ].join("\n") + "\n",
+    2
+  );
+  assert.equal(probe.totalCachedTokens, 700);
+});
+
 test("_applySglangMetrics: prompt − cached fallback without per-mode counters", () => {
   const probe = new LlmProbe({ lanIp: "10.0.0.1" }, 30000);
   probe._applySglangMetrics(
@@ -935,4 +977,98 @@ test("probe: SGLang without /metrics leaves KV fill unknown, not stale", async (
   assert.equal(snap.kvCacheUsage, null);
   assert.equal(snap.weightsGb, 71.066);
   assert.equal(snap.kvCacheGb, 10.729);
+});
+
+test("_applySglangMetrics: tags the cached total with the counter it came from (#448)", () => {
+  const probe = new LlmProbe({ lanIp: "10.0.0.1" }, 30000);
+  const base = [
+    "sglang:generation_tokens_total 10",
+    "sglang:prompt_tokens_total 1000",
+    'sglang:realtime_tokens_total{mode="prefill_compute"} 300',
+    'sglang:realtime_tokens_total{mode="prefill_cache"} 650',
+    "sglang:num_running_reqs 0",
+  ];
+  // Before the first cache hit SGLang has no cached_tokens_total series yet: scheduler counter, tagged as such.
+  probe._applySglangMetrics(base.join("\n") + "\n", 2);
+  assert.equal(probe.totalCachedTokens, 650);
+  assert.equal(probe.totalCachedTokensSource, "sglang:realtime");
+  probe._applySglangMetrics([...base, 'sglang:cached_tokens_total{cache_source="device"} 700'].join("\n") + "\n", 2);
+  assert.equal(probe.totalCachedTokens, 700);
+  assert.equal(probe.totalCachedTokensSource, "sglang:request");
+  assert.equal(probe._getSnapshot().totalCachedTokensSource, "sglang:request");
+});
+
+test("probe: steady-state SGLang with Prometheus metrics uses 2 GETs/tick (/v1/models + /metrics) and reads num_queue_reqs (#454)", async () => {
+  const probe = new LlmProbe({ lanIp: "10.0.0.1" }, 30000);
+  let calls = [];
+  let gen = 100;
+  let modelId = "qwen3-32b";
+  probe._fetch = async (url) => {
+    const p = new URL(String(url)).pathname;
+    calls.push(p);
+    if (p === "/v1/models") {
+      return { ok: true, status: 200, json: async () => ({ data: [{ id: modelId, owned_by: "sglang", max_model_len: 131072 }] }) };
+    }
+    if (p === "/server_info") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model_path: "/models/qwen3-32b",
+          context_length: 131072,
+          max_running_requests: 32,
+          internal_states: [{ memory_usage: { weight: 20.5, kvcache: 12.2 } }],
+        }),
+      };
+    }
+    if (p === "/model_info") {
+      return { ok: true, status: 200, json: async () => ({ model_path: "/models/qwen3-32b" }) };
+    }
+    if (p === "/metrics") {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => [
+          `sglang:generation_tokens_total ${gen}`,
+          "sglang:prompt_tokens_total 500",
+          "sglang:num_running_reqs 2",
+          "sglang:num_queue_reqs 3",
+          "sglang:gen_throughput 85.5",
+          "sglang:token_usage 0.25",
+        ].join("\n") + "\n",
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}), text: async () => "" };
+  };
+
+  // First poll detects sglang, caches /server_info and /model_info, and skips /v1/loads since /metrics carries running+queue+gen.
+  const first = await probe.probe();
+  assert.equal(first.backend, "sglang");
+  assert.equal(first.requestsRunning, 2);
+  assert.equal(first.requestsWaiting, 3);
+  assert.equal(first.weightsGb, 20.5);
+  assert.equal(first.kvCacheGb, 12.2);
+  assert.equal(first.slotsTotal, 32);
+  assert.ok(!calls.includes("/v1/loads"), "must skip /v1/loads when /metrics reports running+queue+throughput");
+
+  // Second poll: only /v1/models and /metrics!
+  calls = [];
+  gen = 200;
+  probe.lastProbeTime -= 2000;
+  const second = await probe.probe();
+  assert.deepEqual(calls, ["/v1/models", "/metrics"]);
+  assert.equal(second.requestsRunning, 2);
+  assert.equal(second.requestsWaiting, 3);
+  assert.equal(second.weightsGb, 20.5);
+  assert.equal(second.kvCacheGb, 12.2);
+  assert.equal(second.slotsTotal, 32);
+  assert.equal(second.generationTps, 85.5);
+
+  // Model change invalidates both caches and refreshes /server_info and /model_info once.
+  calls = [];
+  modelId = "qwen3-72b";
+  probe.lastProbeTime -= 2000;
+  await probe.probe();
+  assert.ok(calls.includes("/server_info"));
+  assert.ok(calls.includes("/model_info"));
 });

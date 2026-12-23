@@ -8,7 +8,9 @@ import { buildToolEvalArgs, splitExtraArgs, validateBaseUrl } from "../argv.js";
 import { ARG_SPEC, publicSpec, specByName } from "../spec.js";
 import { ToolEvalManager, reduceProgress, emptyProgress, summarizeResult } from "../ToolEvalManager.js";
 import { ToolEvalStore, isValidRunId, newRunId } from "../ToolEvalStore.js";
-import { buildRunProgram, installCommandLine, secretsPayload } from "../commands.js";
+import { buildRunProgram, buildStatusProgram, buildInstallProgram, encodeToolEvalProgram, installCommandLine, secretsPayload } from "../commands.js";
+import { toolEvalSpawn } from "../spawn.js";
+import { defaultSpawn } from "../../llmlaunch/LauncherManager.js";
 import { installFakeTool } from "./fakeTool.js";
 
 const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
@@ -471,4 +473,155 @@ test("stale pid: an existing exit file means the run is not alive, and the wrapp
   assert.equal(check.state, "finished");
   const stop = await mgr.stopRun(spark, id);
   assert.match(stop.output, /not running/);
+});
+
+
+// ---- Windows vs Linux Tool Eval encoding and spawn ----
+
+function decodeLinuxWrap(cmd) {
+  const m = /printf %s '([A-Za-z0-9+/=]+)'/.exec(cmd);
+  assert.ok(m, `expected Linux wrap in: ${cmd.slice(0, 160)}`);
+  return Buffer.from(m[1], "base64").toString("utf8");
+}
+
+function decodeEncodedCommand(cmd) {
+  const m = / -EncodedCommand\s+(\S+)/.exec(cmd);
+  assert.ok(m, `expected EncodedCommand in: ${cmd.slice(0, 160)}`);
+  return Buffer.from(m[1], "base64").toString("utf16le");
+}
+
+function decodeWindowsBody(cmd) {
+  const ps = decodeEncodedCommand(cmd);
+  const m = /\$b64 = '([A-Za-z0-9+/=]+)'/.exec(ps);
+  assert.ok(m, `expected $b64 in PowerShell script: ${ps.slice(0, 200)}`);
+  return Buffer.from(m[1], "base64").toString("utf8");
+}
+
+test("Tool Eval Linux wrap is unchanged; Windows uses a PowerShell-encoded temp-file runner", () => {
+  const linux = buildStatusProgram();
+  const linuxExplicit = buildStatusProgram({ platform: "linux" });
+  assert.equal(linux, linuxExplicit);
+  assert.match(linux, /^bash -c "\$\(printf %s '/);
+  assert.ok(!linux.includes("EncodedCommand"));
+  const linuxBody = decodeLinuxWrap(linux);
+  assert.match(linuxBody, /command -v uv/);
+  assert.match(linuxBody, /echo "UV=/);
+
+  const win = buildStatusProgram({ platform: "windows" });
+  assert.match(win, /^powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand /);
+  assert.ok(!win.includes('bash -c "$(printf'));
+  const ps = decodeEncodedCommand(win);
+  assert.match(ps, /FromBase64String/);
+  assert.match(ps, /& \$bash \$path/);
+  assert.ok(!ps.includes("bash -s"));
+  assert.equal(decodeWindowsBody(win), linuxBody);
+
+  const installLinux = buildInstallProgram({ upgrade: false, nonce: "n1" });
+  const installWin = buildInstallProgram({ upgrade: false, nonce: "n1", platform: "windows" });
+  assert.equal(decodeWindowsBody(installWin), decodeLinuxWrap(installLinux));
+  assert.match(decodeLinuxWrap(installLinux), /uv tool install --force/);
+
+  const runLinux = buildRunProgram({ runId: "te-20261007-100000-abcd", argvB64: Buffer.from("--short\0").toString("base64"), displayLine: "tool-eval-bench --short" });
+  const runWin = buildRunProgram({ runId: "te-20261007-100000-abcd", argvB64: Buffer.from("--short\0").toString("base64"), displayLine: "tool-eval-bench --short", platform: "windows" });
+  assert.equal(decodeWindowsBody(runWin), decodeLinuxWrap(runLinux));
+  assert.equal(encodeToolEvalProgram("echo ok", "linux"), encodeToolEvalProgram("echo ok"));
+  assert.match(encodeToolEvalProgram("echo ok"), /^bash -c /);
+  assert.match(encodeToolEvalProgram("echo ok", "Windows"), /EncodedCommand/);
+});
+
+test("defaultSpawn still refuses Windows LLM launchers; toolEvalSpawn does not use that throw", () => {
+  const winSpark = { id: "surface-ultra", platform: "windows", isLocal: false };
+  assert.throws(() => defaultSpawn(winSpark, "true"), /LLM launcher is not supported on Windows units \(surface-ultra\)/);
+  // Missing SSH config throws from the SSH transport, not the LLM-launcher guard.
+  assert.throws(() => toolEvalSpawn(winSpark, "true"), /SSH config missing for surface-ultra/);
+});
+
+test("Tool Eval Manager default spawn is toolEvalSpawn, and status encodes Windows programs", async () => {
+  const home = tmp("te-win-");
+  const store = new ToolEvalStore({ file: path.join(home, "runs.json"), resultsDir: path.join(home, "results") });
+  const defaults = new ToolEvalManager({ store });
+  assert.equal(defaults.spawnProcess, toolEvalSpawn);
+
+  let seenCmd = null;
+  const mgr = new ToolEvalManager({
+    store,
+    spawnProcess: (_spark, cmd, opts = {}) => {
+      seenCmd = cmd;
+      return spawn("bash", ["-c", "printf 'BIN=\\nUV=/c/Users/sparkdash/.local/bin/uv\\nPYTHON=\\nWORKDIR=/c/Users/sparkdash/.local/share/sparkdash/tool-eval\\n'"], {
+        stdio: [opts.stdin ? "pipe" : "ignore", "pipe", "pipe"],
+      });
+    },
+  });
+  const st = await mgr.status({ id: "surface-ultra", platform: "windows", name: "Surface-ULTRA" });
+  assert.match(seenCmd, /EncodedCommand/);
+  assert.ok(!seenCmd.includes('bash -c "$(printf'));
+  assert.equal(st.reachable, true);
+  assert.equal(st.installed, false);
+  assert.equal(st.uv, "/c/Users/sparkdash/.local/bin/uv");
+
+  seenCmd = null;
+  const linux = await mgr.status({ id: "s-linux", platform: "linux", name: "Linux Spark" });
+  assert.match(seenCmd, /^bash -c "\$\(printf %s '/);
+  assert.ok(!seenCmd.includes("EncodedCommand"));
+  assert.equal(linux.uv, "/c/Users/sparkdash/.local/bin/uv");
+});
+
+test("status reads PEP 610 direct_url.json commit and checkUpdate compares against GitHub HEAD (#513)", async () => {
+  const home = tmp("te-commit-");
+  const store = new ToolEvalStore({ file: path.join(home, "runs.json"), resultsDir: path.join(home, "results") });
+  const sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+  const newerSha = "fedcba9876543210fedcba9876543210fedcba98";
+
+  const binDir = path.join(home, ".local", "bin");
+  const venvBin = path.join(home, "venv", "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(venvBin, { recursive: true });
+  const realBin = path.join(venvBin, "tool-eval-bench");
+  fs.writeFileSync(realBin, "#!/usr/bin/env bash\necho 'tool-eval-bench 3.3.0'\n", { mode: 0o755 });
+  fs.symlinkSync(realBin, path.join(binDir, "tool-eval-bench"));
+  const distInfo = path.join(home, "site", "tool_eval_bench-3.3.0.dist-info");
+  fs.mkdirSync(distInfo, { recursive: true });
+  fs.writeFileSync(path.join(distInfo, "METADATA"), "Metadata-Version: 2.1\nName: tool-eval-bench\nVersion: 3.3.0\n");
+  fs.writeFileSync(path.join(distInfo, "direct_url.json"), JSON.stringify({
+    url: "https://github.com/SeraphimSerapis/tool-eval-bench.git",
+    vcs_info: { vcs: "git", commit_id: sha },
+  }));
+  fs.writeFileSync(
+    path.join(venvBin, "python3"),
+    `#!/usr/bin/env bash\nPYTHONPATH="${path.join(home, "site")}" exec /usr/bin/env python3 "$@"\n`,
+    { mode: 0o755 }
+  );
+  const script = decodeLinuxWrap(buildStatusProgram());
+  const out = await new Promise((resolve, reject) => {
+    const child = spawn("bash", ["-c", script], { env: { ...process.env, HOME: home, PATH: `${binDir}:/usr/bin:/bin` } });
+    let buf = "";
+    child.stdout.on("data", (d) => { buf += d; });
+    child.on("error", reject);
+    child.on("close", () => resolve(buf));
+  });
+  assert.match(out, /VERSION=tool-eval-bench 3\.3\.0/);
+  assert.match(out, new RegExp(`COMMIT=${sha}`));
+
+  let latest = sha;
+  let call = 0;
+  const mgr = new ToolEvalManager({
+    store,
+    spawnProcess: (_spark, _cmd, opts = {}) => {
+      call += 1;
+      const body = call % 2 === 1
+        ? `BIN=/u/tool-eval-bench\\nVERSION=tool-eval-bench 3.3.0\\nCOMMIT=${sha}\\nUV=/u/uv\\n`
+        : `LATEST=${latest}\\nLATEST_DATE=2026-12-14T00:00:00Z\\n`;
+      return spawn("bash", ["-c", `printf '${body}'`], { stdio: [opts.stdin ? "pipe" : "ignore", "pipe", "pipe"] });
+    },
+  });
+  const same = await mgr.checkUpdate({ id: "s1", name: "Spark 1" });
+  assert.equal(same.installed, true);
+  assert.equal(same.installedCommit, sha.slice(0, 9));
+  assert.equal(same.upToDate, true);
+
+  latest = newerSha;
+  const outdated = await mgr.checkUpdate({ id: "s1", name: "Spark 1" });
+  assert.equal(outdated.installedCommit, sha.slice(0, 9));
+  assert.equal(outdated.latestCommit, newerSha);
+  assert.equal(outdated.upToDate, false);
 });

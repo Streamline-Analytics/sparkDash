@@ -1,7 +1,7 @@
 # sparkDash ⚡ — Multi-unit monitoring dashboard for NVIDIA DGX Spark
 
 <p align="center">
-  <a href="#latest-version-changelog"><img src="https://img.shields.io/badge/version-v2.91.0-2d9d78?style=flat-square" alt="Latest version: v2.91.0"></a>
+  <a href="#latest-version-changelog"><img src="https://img.shields.io/badge/version-v2.95.0-2d9d78?style=flat-square" alt="Latest version: v2.95.0"></a>
   <img src="https://img.shields.io/badge/platform-arm64-2d9d78?style=flat-square" alt="Platform: ARM64">
   <img src="https://img.shields.io/badge/React-19-58c4dc?style=flat-square&logo=react" alt="React 19">
   <img src="https://img.shields.io/badge/Express-5-000000?style=flat-square&logo=express" alt="Express 5">
@@ -14,7 +14,7 @@
 
 <p align="center"><sub>macOS (darwin) SSH collectors authored by <a href="https://github.com/MikeGibbsOnyx">C. Michael Gibbs</a> and <a href="https://x.com/nyxvoss_ai">Nyx Voss</a> (Onyx AI Labs) — <a href="https://github.com/MikeGibbsOnyx/sparkDash/commits?author=MikeGibbsOnyx">commits</a>. sparkDash by <a href="https://github.com/MiaAI-Lab">Mia's AI Lab</a>.</sub></p>
 
-> **New in v2.91.0:** Remove agent junk — find and clear what coding agents left behind, with a smart guess for each item; Storage Manager on Linux GPU hosts; ignis engines; macOS memory pressure; lighter GPU polling. [See the release highlights](#latest-version-changelog).
+> **New in v2.95.0:** Read-only NAS units (SMART, RAID, SSD cache, UPS); touchscreen Kiosk mode; LLM Servers view & 7 newly supported engines (DGPP, Basalt, REXL3, Lemonade, infernix, llama-swap, Project Maya); Fleet temperature tile & average chart; Traditional Chinese & Korean locales; upgraded median/band History charts; AMD APU unified memory & Intel Arc `i915` support; update notifications; 12-hour clock. [See the release highlights](#latest-version-changelog).
 
 sparkDash is a real-time web dashboard for one or more **NVIDIA DGX Spark (GB10)** machines in a single browser window. It streams GPU, CPU, unified memory, storage, network, and local LLM metrics — and lets you add, edit, reorder, or remove Sparks from the UI without restarts or code changes.
 
@@ -23,6 +23,8 @@ It also supports **non-Spark units**: any Linux machine with an NVIDIA GPU (e.g.
 Monitored units run **Linux**, **macOS**, or **Windows** (a Windows PC with an NVIDIA GPU — or an AMD-iGPU Windows host like a Strix Halo, whose GPU usage comes from Windows' GPU engine counters; see [Windows PCs](#windows-pcs)).
 
 **Apple Silicon Macs** (for example a Mac Studio serving models with [oMLX](https://github.com/jundot/omlx)) can be added as a **Mac** unit. They are read over SSH with stock macOS tools, optionally plus a small [on-device agent](agents/macos/README.md) that adds the model-runtime inventory and explicit unavailable readings. See [Mac units](#mac-units).
+
+A **NAS** (Synology DSM, UGOS Pro, or any Linux box without a GPU) can be added as a read-only **NAS** unit over SSH: CPU, memory, volumes and network like any Linux host, plus per-drive SMART health and temperature, RAID arrays with rebuild progress, SSD cache, and an attached UPS. A value the NAS does not expose shows **Unknown**. There is no GPU domain, no agent and no model launcher. See [NAS units](#nas-units).
 
 <img src="./.github/screenshot.png" alt="sparkDash Overview page with multiple DGX Spark units, GPU metrics, and LLM status">
 
@@ -57,6 +59,7 @@ Monitored units run **Linux**, **macOS**, or **Windows** (a Windows PC with an N
 - [RoCE / RDMA monitoring](#roce--rdma-monitoring)
 - [Intel Arc GPUs](#intel-arc-gpus)
 - [Windows PCs](#windows-pcs)
+- [NAS units](#nas-units)
 - [Full changelog](./CHANGELOG.md)
 - [Quick start](#quick-start)
 - [Architecture](#architecture)
@@ -67,6 +70,7 @@ Monitored units run **Linux**, **macOS**, or **Windows** (a Windows PC with an N
 - [Security](#security)
 - [Scripts](#scripts)
 - [How it works](#how-it-works)
+- [JSON training progress](#json-training-progress)
 - [Contributing](#contributing)
 - [License](#license)
 - [Acknowledgements](#acknowledgements)
@@ -74,6 +78,16 @@ Monitored units run **Linux**, **macOS**, or **Windows** (a Windows PC with an N
 ---
 
 ## Latest version changelog
+
+### Version 2.95.0
+
+- **NAS units (read-only over SSH):** monitor Synology DSM, UGOS Pro, or GPU-less Linux boxes with per-drive SMART health/temps, RAID arrays, SSD cache, and UPS status.
+- **LLM Servers view & 7 new engines:** dedicated LLM Servers page with per-endpoint history and insights, active-port promotion, vLLM Req/s and 24h OK/fail counters, plus full support for **DGPP**, **Basalt**, **REXL3**, **Lemonade**, **infernix**, **llama-swap**, and **Project Maya** (plus llama.cpp router mode & `/metrics` fallback, Ollama `/api/ps` residency, faster SGLang polling, and TensorFold KV pool tokens).
+- **Touchscreen Kiosk mode & Fleet temperature:** compact touchscreen `/kiosk` layout with touch panels, stale-collector badges, and labeled chart axes; Fleet average line on Temps and a hideable Overview **Fleet temp** tile.
+- **Better History charts:** solid per-grid lines drawn at the median over a min–max band, plus Active avg excluding idle polls for decode and prefill.
+- **Languages & UI polish:** **Traditional Chinese (`zh-TW`)**, **Korean (`한국어`)**, comprehensive **Simplified Chinese (`zh-CN`)** coverage, opt-in **12-hour clock**, configurable unified-memory warning threshold, upstream update notifications, and opt-in JSON **Training** reports.
+- **Hardware & agents:** AMD APU unified-memory detection, Windows AMD iGPU carveout vs GTT separation, Intel Arc `i915` support, macOS SSH `macmon` fallback + AppleSMC temps + live agent network speeds + `/Volumes/*` drives, RoCE pressure vs loss separation, and native **Pi**, **OpenCode**, **Prime Agent**, and **oh-my-pi** harness session sources.
+- **Benchmarks & security:** Quality bench scoring v5 (Reasoning units & LaTeX stripping), DecodeBench thinking-mode prefill fix, Tool Eval PEP 610 update checks, and fail-closed remote auth when `SPARKDASH_ALLOW_OPEN_REMOTE=0` without a token.
 
 ### Version 2.91.0
 
@@ -147,7 +161,7 @@ Monitored units run **Linux**, **macOS**, or **Windows** (a Windows PC with an N
 - **Benchmarks section**: Decode, Prefill, Quality and the new **Tool Eval Bench** (trials, side-by-side compare, one-click upgrade).
 - **Showcase** is now an in-app page with much smoother streaming; **Token totals**, **Fleet energy** and **Activity** get their own pages.
 - Start and stop your own LLMs from the dashboard; live prefill tok/s during long prefills; Quality bench with GSM8K and MMLU.
-- **Health findings** per Spark (hot GPU, low unified memory under 3 GB, Xid/OOM errors, slow links) and Activity events for them; **Clear / Reset** for Activity, Fleet energy and Token totals.
+- **Health findings** per Spark (hot GPU, unified memory low below 3 GB by default, Xid/OOM errors, slow links) and Activity events for them; **Clear / Reset** for Activity, Fleet energy and Token totals.
 - **Mobile**: docked tab bar with iOS-style motion, a Stats tab (Token totals, Fleet energy, Activity) and a rebuilt Spark page.
 
 Full history: [CHANGELOG.md](./CHANGELOG.md)
@@ -163,13 +177,13 @@ Full history: [CHANGELOG.md](./CHANGELOG.md)
 | **Windows hosts** | Windows machines with an AMD iGPU (Strix Halo and friends) are first-class units too: agentless PowerShell over OpenSSH, CPU/RAM/disks/network collectors, and GPU usage straight from the engine performance counters (reads like Task Manager). The Add/Edit wizard has a **Strix Halo / Windows host** unit type |
 | **Live streaming** | WebSocket metrics with configurable poll intervals; central history store for sparklines across tab switches |
 | **Local + remote** | Host metrics via sysfs/proc/`nvidia-smi`; remotes over SSH (key or password) |
-| **LLM probe** | Auto-detects llama.cpp, vLLM, sglang, LM Studio, Ollama, ds4-server, EXL3, TensorFold, FreeToken, Strata, q27, NVIDIA Flare, Locals, Splash, or ignis; live decode/prefill tok/s from the engine's own counters where it publishes them (not LM Studio or Ollama); cached vs uncached prefill on ds4, llama.cpp, SGLang, and q27; **daily peak** history on the LLM card |
+| **LLM probe** | Auto-detects llama.cpp, vLLM, sglang, LM Studio, Ollama, ds4-server, EXL3, TensorFold, FreeToken, Strata, q27, NVIDIA Flare, Locals, Splash, ignis, infernix, Basalt, or DGPP; live decode/prefill tok/s from the engine's own counters where it publishes them (not LM Studio or Ollama); cached vs uncached prefill on ds4, llama.cpp, SGLang, q27, infernix, and DGPP; **daily peak** history on the LLM card |
 | **LLM server presets** | One-click **LM Studio :1234** / **Ollama :11434** / **TensorFold :8888** presets in the Add wizard's LLM-ports step, the "+ Add LLM port" panel, and each LLM panel's settings (they fill the port number — they install nothing) |
 | **ComfyUI** | Opt-in probe: queue/jobs, progress, cancel, Open link, inventory, overview chip |
 | **Hermes Agent** | Opt-in per unit: background update check (10 min), status badges, one-click or batch `hermes update` |
 | **Tailnet** | Opt-in probe: flags a unit that is healthy on the LAN but off its tailnet |
 | **spark-attic (spare GPU memory)** | Opt-in per Spark: install the service with confirmation and monitor how much of the GB10 display carveout it lends to CUDA |
-| **Decode benchmark** | Multi-concurrency streaming decode tok/s; type picker (Structured / Prose / Code / JSON). Code is a different Python task per stream. Temperature (default 0.7) and thinking on/off (default on) are selectable; persisted last run. **Start context** (16k to 256k or a custom size) prefills every stream to that depth first, then measures decode from there; it needs prefix caching, and a wave whose context was recomputed is flagged instead of reported as clean. Remote units: LAN HTTP, or SSH tunnel to loopback. **Remote** button for an on-demand HTTPS/host:port target |
+| **Decode benchmark** | Multi-concurrency streaming decode tok/s; type picker (Prose / JSON). Temperature (default 1) and thinking on/off (default on) are selectable; persisted last run. **Start context** (16k to 256k or a custom size) prefills every stream to that depth first, then measures decode from there; it needs prefix caching, and a wave whose context was recomputed is flagged instead of reported as clean. Remote units: LAN HTTP, or SSH tunnel to loopback. **Remote** button for an on-demand HTTPS/host:port target |
 | **Prefill benchmark** | Context-size sweep (1k–300k) of prefill tok/s and TTFT; unique prefix per size; persisted last run. Same remote targeting as decode |
 | **Quality benchmark** | Fixed, seeded quality suite (QA, reasoning, arithmetic, state tracking, GSM8K, MMLU, plus optional instruction following and long-context recall) at temperature 0; per-category and overall score; last 30 runs kept; paired compare with McNemar p-value. Same remote targeting as decode |
 | **Prompt Showcase** | Full-page multi-terminal LLM streaming demo (up to 32 prompts) with live tok/s and copy-out |
@@ -182,15 +196,17 @@ Full history: [CHANGELOG.md](./CHANGELOG.md)
 | **Power controls** | Graceful shutdown (SSH host script). Wake-on-LAN is for dedicated GPU hosts whose NIC supports it. DGX Spark does not wake from a magic packet |
 | **Spark roles** | **Head** / **Worker** / **Standalone** — worker label + head link; standalone can disable LLM monitoring; optional hide workers from Overview and tabs |
 | **Unified memory** | GB10 128 GB LPDDR5X pool (~273 GB/s), GPU/CPU split, bandwidth via `nvidia-smi dmon`. Non-Spark hosts show discrete **VRAM** (nvidia-smi) and system **RAM** separately |
-| **Health findings** | Small explainable rules over metrics already collected: GPU running hot (85 / 90 °C), GPU stuck in a low-power state, unified memory low (under 3 GB warns, under 1.5 GB critical), NVIDIA **Xid** errors and kernel **OOM kills**, several models loaded while memory is busy, a link slower than 1 Gb/s, and RoCE link / loss. Shown as chips on the cards and in full on the unit page; changes are logged to **Activity** |
+| **Health findings** | Small explainable rules over metrics already collected: GPU running hot (85 / 90 °C), GPU stuck in a low-power state, unified memory low (warns below 3 GB by default, under 1.5 GB critical; the warning is configurable in Settings), NVIDIA **Xid** errors and kernel **OOM kills**, several models loaded while unified memory is tight (70 % in use with under 64 GB free, or under 15 % of the pool free), a link slower than 1 Gb/s, and RoCE link / loss / receiver pressure. Shown as chips on the cards and in full on the unit page; changes are logged to **Activity** |
 | **Fleet pages** | **Token totals** (per model, hourly / daily history), **Fleet energy** (rolling 24 h / 31 d plus a permanent monthly archive, optional cost), and **Activity** (event log with filters). Each page can be cleared or reset from its **Clear / Reset…** menu |
 | **RoCE / RDMA** | Per-port link state and rate, traffic, drops, PFC and QoS (trust mode, DSCP), and RDMA counters, read from sysfs / ethtool / `mlnx_qos` on the Spark (see [RoCE / RDMA monitoring](#roce--rdma-monitoring)) |
 | **Windows PCs** | A Windows PC with an NVIDIA GPU is a first-class unit over the built-in OpenSSH server; an AMD-iGPU Windows host (Strix Halo) works too — its GPU usage comes from Windows' GPU engine counters (see [Windows PCs](#windows-pcs)) |
+| **NAS units** | A GPU-less Linux NAS (Synology DSM, UGOS Pro, generic) monitored read-only over SSH: CPU, memory, volumes, network, per-drive SMART health and temperature, RAID arrays and rebuilds, SSD cache and a NUT UPS, with health alerts (see [NAS units](#nas-units)) |
 | **Mobile + PWA** | A phone layout with a docked tab bar (Overview, Sparks, Stats, Settings); installable to the home screen over HTTPS (see [Mobile PWA](#mobile-pwa-install-on-a-phone)) |
 | **Time zone** | **Settings → Time zone** sets hour and day boundaries and labels on the Tokens, Energy and Activity charts, whatever device you view them on |
 | **Prometheus** | Opt-in `GET /metrics` export (see [Prometheus](#prometheus)) |
 | **Metrics history** | Opt-in (**Settings → Metrics history**): 48 h of 1-minute and 30 days of 15-minute avg/max per unit — GPU, memory headroom, CPU, RAM, network, LLM tok/s and KV fill — kept by the server across reloads and restarts and charted in a History panel on the unit page (1h–30d, shared crosshair). The 8 h GPU chart and 7-day Temps history are always on |
 | **Restart from the UI** | When the fleet changes and Energy needs a restart, a **Restart sparkDash** button restarts the Docker container (only offered when it can) |
+| **Update notification** | When upstream `main` moves ahead of the running version, a dismissible popup and a rail/top-bar badge show both versions, the applicable `CHANGELOG.md` notes and the manual upgrade command; the answer is reused for 6 h after a successful check (failures back off from 5 min), silent when offline, disabled with `SPARKDASH_UPDATE_CHECK=off` |
 | **Themes** | Dark, light, cool white, OLED — neutral palettes, persisted in `localStorage` |
 | **Secrets** | SSH passwords AES-256-GCM encrypted; never in `sparks.json` or API responses |
 | **Docker-first** | Single privileged container for host metrics; prod and dev Compose files |
@@ -458,20 +474,22 @@ Service worker caching: hashed `assets/*` are cache-first (immutable), `index.ht
 
 ## Kiosk (wall display)
 
-Open **`/kiosk`** (sidebar → **Kiosk**, or **Kiosk** in the command palette) on a TV or a spare monitor. It has no menus and shows up to six units on one screen in at least two rows (3 × 2 on a 16:9 wall), in whichever column count gives the largest cards; each card sizes its type from its share of the screen, so it reads from across a room on a 720p TV or a 4K wall. A larger fleet keeps that card size and scrolls under the header, snapping a whole row at a time.
+Open **`/kiosk`** (sidebar → **Kiosk**, or **Kiosk** in the command palette) on a touchscreen, TV or spare monitor. On a large display, up to six units fit on one screen (3 × 2 on a 16:9 wall). Each card sizes its type from its share of the screen, so it reads from across a room on a 720p TV or a 4K wall. A larger fleet keeps that card size and scrolls under the header, snapping a whole row at a time.
 
-- **Header:** fleet decode tok/s with its 30-minute trace, GPU power, the hottest GPU, queued requests, energy and output tokens over the last 24 hours (from Fleet energy; marked *est.* when estimated), units online, and the clock in the configured time zone.
-- **A card per unit in large type:** name, role (a worker's names its head), the served model with its context (in a pill on the name line) and IP; memory split as on the Overview (model / system / other, with the space free, and system RAM on a host with a discrete card; a Mac, whose GPU shares the system's memory, shows its unified pool, how much of it is in use and what the system has available); GPU use, temperature and power, CPU use and temperature, free space on the root disk, and live decode and prefill tok/s in one block of figures; and a 30-minute trace of GPU and CPU use and generation / prefill tok/s, drawn as smooth curves that never overshoot a sample, that takes the rest of the card. The figures come from the same code as the Overview card; its smaller extras (per-stream rates, slots, power limits, CPU power, storage used / total, chips and the model launcher) stay on the Overview.
-- **Alerts:** a band at the bottom lists the same alerts as the Overview (the server's firing set while alert notifications are on), and is hidden when there are none.
+- **The header** groups fleet decode tok/s, running slots, and queued requests. It highlights a queue while all reported slots are occupied and shows the inference state alongside each loaded model. It also shows fleet unified memory, GPU power, the hottest GPU, units online, telemetry age, and the clock in the configured time zone. Tap **Last 24 h** to see energy and output tokens, or tap fleet decode for its 30-minute trace.
+- **Unit cards** show the memory breakdown and free capacity, highlight low memory, and mark stale collector readings. Details include the node's role, IP, GPU and CPU metrics, root disk free space, and decode and prefill rates. Tap a trace or use its arrow keys to inspect a minute's readings and timestamp.
+- **Alerts** list the same conditions as the Overview. LLM availability appears as a status message in the header. Tap a node alert to open its details. The alert age comes from the server's start time where available, or from when the kiosk first saw the condition.
 
-Traces come from **Settings → Metrics history** (one-minute averages, refreshed every minute), so a reloaded wall shows the last half hour at once; with history off they start from what the browser has collected. The wall never dims or flashes for a slow or failed update: it keeps its last good frame and the clock shows how old it is. The page keeps the screen awake where the browser supports it (Screen Wake Lock), hides the cursor after three seconds, and **Esc** returns to the dashboard. **Settings → Hide workers** and **Show VRAM breakdown** apply here too. Below 760 px wide (a phone) the cards stack and scroll.
+The kiosk automatically switches between the wall and compact layouts as the viewport resizes. It uses the compact layout at a width of 1100 CSS pixels or less, or a height of 650 CSS pixels or less. Fleet totals wrap, and active alerts appear above the cards. Online cards show GPU and CPU usage and temperatures alongside the memory bar. Cards with enough room also show the node's decode rate. Tap a card to open its detail panel. Cards scroll in up to two columns by default, stacking below 760 CSS pixels wide. Tap the lightning icon to return to the dashboard.
+
+Traces come from **Settings → Metrics history** (one-minute averages, refreshed every minute), so a reloaded wall shows the last half hour at once. With history off they start from what the browser has collected. When updates stop, the kiosk keeps the last received readings and marks them stale. The page keeps the screen awake where the browser supports it (Screen Wake Lock) and hides the cursor after three seconds. **Esc** closes an open panel or returns to the dashboard. **Settings → Hide workers** and **Show VRAM breakdown** apply here too.
 
 URL flags choose the layout without touching settings:
 
 | Flag | Effect |
 |------|--------|
-| `?fit=scroll` | Cards of a fixed 3:2 shape that scroll, instead of fitting one screen (`shrink`, the default) |
-| `?cols=N` | A fixed number of columns (1–8) instead of the layout that gives the largest cards |
+| `?fit=scroll` | On large displays, use scrollable 3:2 cards. `shrink` fits the wall display to the screen by default |
+| `?cols=N` | Set the column count (1–8). The compact layout limits it to the number of columns that fit at a readable width |
 | `?theme=oled` | A theme for this screen only (`white`, `light`, `dark`, `oled`); it is not saved |
 
 ## Glance integration
@@ -737,7 +755,7 @@ Spark units with RDMA devices (the CX7 ports) get a **RoCE / RDMA** panel on the
 
 Everything comes from the Spark itself: `/sys/class/infiniband`, `/sys/class/net`, `ethtool -S` / `-a` and `mlnx_qos -i`. The fast part (link, RDMA payload rates, counters, netdev traffic) is read about every 5 s; the slow part (ethtool counters, PFC and trust) every 30 s. Units without RDMA devices are skipped and re-checked every 10 minutes. The API exposes it as `metrics.roce` in `/api/sparks/:id/metrics`.
 
-Two health findings use it: **a RoCE link went down** (a port that was up, critical) and **RoCE is dropping packets** (RDMA loss counters such as `out_of_buffer` or sequence errors rising for three samples in a row, or port discards / CRC errors rising on two consecutive 30 s readings; a single dropped frame is not reported). Ports that never came up are not reported. Switch telemetry (PFC and ECN statistics on the switch side) is not part of this; it could be added later as an optional integration.
+Three health findings use it: **a RoCE link went down** (a port that was up, critical), **RoCE is dropping packets** (RDMA loss counters such as `packet_seq_err`, `local_ack_timeout_err` or `req_rnr_retries_exceeded` rising for three samples in a row, or port discards / CRC / symbol errors rising on two consecutive 30 s readings; a single dropped frame is not reported) and **receive buffers keep running out on a RoCE port** (`out_of_buffer` / `rnr_nak_retry_err`, the RDMA receiver answering RNR NAK and the peer retrying, or the netdev's `rx_out_of_buffer`, the kernel receive queue, on the same streaks; RDMA RNR can be retried while host receive-queue exhaustion drops frames that a transport such as TCP may retransmit, and the finding is held for five minutes so a bursty workload is one episode, with notifications off by default). Findings name the counters that rose. Ports that never came up are not reported. Switch telemetry (PFC and ECN statistics on the switch side) is not part of this; it could be added later as an optional integration.
 
 ---
 
@@ -762,6 +780,44 @@ sparky ALL=(root) NOPASSWD: SPARKDASH_INTEL_VRAM
 Use the full path of `cat` that `command -v cat` prints for that user (`/usr/bin/cat` or `/bin/cat`; they are the same file on merged-`/usr` systems) and escape the colons of the PCI address with a backslash, as above. Do not use `*` in the paths: in sudoers a wildcard also matches spaces and `/`, so `.../dri/*/tile0/vram_mm` would also allow `cat` of other files. On sudo 1.9.10 or newer a regular expression pins the same set: `/usr/bin/cat ^/sys/kernel/debug/dri/[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]/tile[0-3]/vram_mm$`. Check the rule with `sudo -n cat /sys/kernel/debug/dri/<pci-address>/tile0/vram_mm` as that user. The local unit (the container with `pid: host`) runs as root and needs no rule.
 
 **Health.** Intel cards are shown and counted in the power and VRAM totals but are not judged by the NVIDIA-tuned health thresholds. If `nvidia-smi` is installed but returns no devices on a host that has an Intel card, the GPU collection is reported as failed (the Intel card is still shown), so a broken NVIDIA driver does not look healthy; a host with no `nvidia-smi` at all is treated as Intel-only.
+
+## NAS units
+
+A unit with **Unit type → NAS** (`kind: "nas"`) is a GPU-less Linux NAS — Synology DSM, UGOS Pro, or any generic Linux box — monitored **read-only over SSH** by a non-root user, with no on-device agent. The monitor skips the GPU domain, so a missing GPU is absent from the snapshot, never a failed `nvidia-smi` probe or a fabricated idle reading.
+
+CPU, memory, volumes, disk rates and network come from the shared Linux host path. A slower NAS survey (one SSH round trip, every 60 s by default) adds:
+
+| Panel | What it shows | Source (no root needed unless noted) |
+|---|---|---|
+| **Drives** | Bay, model, capacity, serial, firmware, temperature, health verdict, power-on hours, reallocated / pending / uncorrectable / CRC counters, SSD remaining life, full SMART attribute table | DSM: `/run/synostorage/disks/*` (DSM's own per-disk record, including its cached SMART table). Elsewhere: `/sys/block`, hwmon `drivetemp`, then `smartctl -i -H -A -n standby` |
+| **Storage** | md RAID arrays: level, role (data, SSD cache, DSM system/swap), slot map, members, degraded state, rebuild / resync / scrub progress with ETA; DSM volumes and their SSD cache | `/proc/mdstat`, `/sys/block/md*/md`, `/run/synostorage/volumetab` |
+| **UPS** | Status (mains, battery, low battery, replace battery), charge, runtime, load, output power, voltages | NUT `upsc` (DSM runs a NUT server for a USB UPS) |
+
+The header shows the platform model and OS version (for example *Synology DS423+ · DSM 7.4.1-90080 Update 2*).
+
+**Unknown, never invented.** A field no read-only interface provides stays **Unknown**. On generic Linux `smartctl` usually needs root: once every disk refuses it the probe stops asking. It runs with `-n standby`, a 6-second per-drive limit (when the NAS has `timeout`) and SATA device autodetection. The kernel's `drivetemp` sensor also talks to the drive and is read on generic Linux even with **smartctl** off. Some drives wake for either: if your disks must stay asleep, turn **smartctl** off, raise the survey interval, and unload `drivetemp`. On DSM `drivetemp` is never read and DSM's own records come first; `smartctl` is asked only about a disk DSM keeps no verdict for. Power-on hours follow the SMART attribute's name; a vendor that stores another unit under `Power_On_Hours` is shown as reported. DSM's system (`md0`) and swap (`md1`) arrays keep a slot for every bay, so an empty bay there is not reported as degraded.
+
+**Power.** The UPS reports load for everything plugged into it, so its output power (reported, or estimated as load × the UPS's nominal watts) is shown on the UPS panel only. A NAS is not part of **Fleet energy**: it has no measured power, and the generic CPU model (sized for workstation CPUs) would invent one, so its CPU power shows as unavailable and it neither adds to the fleet total nor lowers its coverage.
+
+**Health alerts.** A NAS raises findings like any other unit: a degraded or broken array (critical), a rebuild in progress or a failed spare, a failing drive or one with pending / uncorrectable sectors, a hot drive, a worn SSD, and a UPS on battery, with a low battery, switched off, on bypass, overloaded or needing a new battery. When a survey fails or the NAS goes offline, the last findings are kept until a fresh survey clears them; missing data is never reported as a recovery. Finding titles and hints are translated; the per-drive detail line is English.
+
+**Options** (**Edit → NAS monitoring**, stored as `nas` in `sparks.json`):
+
+| Option | Default | Meaning |
+|---|---|---|
+| `drivePollSeconds` | empty (`POLL_INTERVAL_DRIVES`, 60 s) | Seconds between NAS surveys (15–3600). Longer lets idle drives stay spun down |
+| `smartctl` | `true` | On generic Linux, ask `smartctl` when the platform keeps no verdicts of its own |
+| `upsMonitoring` | `true` | Read a NUT UPS with `upsc` |
+| `upsName` | first that answers | NUT name, `ups` or `ups@host` |
+| `hddWarnC` / `hddCriticalC` | `50` / `55` | Hard-drive temperature thresholds (°C) |
+| `ssdWarnC` / `ssdCriticalC` | `70` / `80` | SSD / NVMe temperature thresholds (°C) |
+| `ssdLifeWarnPct` | `10` | Warn when an SSD's remaining life is at or below this percentage |
+
+Out-of-range values (or a warning threshold at or above its critical one) are rejected when saving, never silently replaced. Hide a drive by adding its device (`sata2`) or bay label (`Drive 1`) to the unit's hidden devices.
+
+A NAS is always read over SSH as a standalone unit. It defaults to LLM monitoring **off**; enable it under Edit if the NAS serves an LLM API. sparkDash starts and changes nothing on a NAS: there is no shutdown (single or **Shut down all**), Storage Manager clean-up, Tool Eval Bench, model launcher, GPU clock or power control, or spark-attic, and the server refuses those actions for a NAS unit. Docker containers on DSM are not listed: the Docker socket is root-only.
+
+**Setting up the NAS.** Enable SSH (DSM: **Control Panel → Terminal & SNMP → SSH**), use a non-root user (on DSM, a member of `administrators`, which SSH requires), and add the unit with its LAN or tailnet address. If the NAS reports drives, arrays or a UPS in a shape the probe does not recognise, open an issue with the raw output of the files and commands in the table above; real outputs are used as test fixtures.
 
 ## Windows PCs
 
@@ -1103,6 +1159,7 @@ sparkDash/
 | DELETE | `/api/events` · `/api/fleet-energy` | Clear Activity or Fleet energy: everything, or only entries older than `?olderThanMs=` |
 | DELETE | `/api/llm-token-totals` | Reset Token totals (all Sparks, or one with `?sparkId=`) |
 | GET | `/api/health` · `/api/auth/status` | Bind / auth mode, the running server's version; whether a token is required and accepted |
+| GET | `/api/update-status` | Running version vs upstream `main`'s `package.json` (cached for 6 h after a successful check): `enabled`, `currentVersion`, `latestVersion`, `updateAvailable` (`null` when unknown), `notes` (applicable changelog excerpt, markdown, `null` when unavailable), `checkedAt` (last success, ms epoch) |
 | GET · PUT · DELETE | `/api/sparks/:id/gpu-clock` | GPU clock cap on a Spark unit: status, apply (`maxMHz`, `persist`), remove (see [GPU clock cap](#gpu-clock-cap)) |
 | POST | `/api/sparks/gpu-clock-all` | GPU clock cap on every Spark at once: `{ maxMHz, persist? }`, or `{ reset: true }`; one result per unit (see [GPU clock cap](#gpu-clock-cap)) |
 | GET · PUT | `/api/sparks/:id/gpu-power` | Per-card power limit on a Linux GPU host: status, set (`limits: [{ uuid, watts }]`, `persist`, optional `sudoPassword`) (see [GPU power limit](#gpu-power-limit)) |
@@ -1133,6 +1190,11 @@ sparkDash/
 | PUT | `/api/settings` | Update global settings |
 | GET | `/api/apikeys/status` · `/api/apikeys/keys` · `/api/apikeys/keys/:id` | Read-only API keys views through the host bridge (opt-in, `404` while off; see [API Keys](#api-keys)) |
 | WS | `/ws` | Real-time metrics stream |
+
+Prefill benchmark result rows include `sampleMeasurements` in request order for successful samples.
+Each entry includes TTFT, elapsed time, token counts and the rate calculation method. The row
+continues to report the median-rate sample and the total elapsed time across all attempts.
+Older saved runs may omit `sampleMeasurements`.
 
 There is no application authentication on the HTTP/WebSocket API. sparkDash therefore binds to loopback and refuses direct LAN binding. Use an SSH tunnel, authenticated TLS reverse proxy, or Tailscale Serve; see [Remote access](./docs/REMOTE-ACCESS.md).
 
@@ -1171,6 +1233,7 @@ Gear icon in the header, or `GET`/`PUT` `/api/settings`:
 | Hide worker nodes | false | Hide Worker-role Sparks from Overview and the tab bar |
 | Temperature unit | Celsius | Display GPU temperature in °C or °F |
 | Time zone | Browser | Hour and day boundaries and labels on the Tokens, Energy and Activity charts (IANA name such as `Europe/Paris`; empty follows each browser). Daily token buckets and monthly energy stay UTC |
+| 12-hour time (`hour12`) | false | Show clock times as 9:04 PM. Off keeps 24-hour times (21:04) on the activity log, event details, chart axes, benchmarks and the other clocks |
 | Benchmark share image | true | Decode/prefill **Copy results** becomes a split button: the label copies the text summary, the caret offers **Copy as text** / **Copy as image** on hover or click. Turn it off to keep the plain button. The image copies where the page has an image clipboard (HTTPS or localhost); over plain http on a LAN IP the card downloads instead |
 | Detailed VRAM breakdown | true | The VRAM bar on the Overview cards and the GPU panel is split by what holds the memory — LLM engine (largest GPU process while an endpoint is serving), system/CPU (GB10 unified pool), other GPU use — over a free track, and turns amber/red on low free memory (GB10: under 8 / 4 GB; discrete GPU: under 2 / 1 GB) rather than on a high percentage. Hover or focus for the breakdown, including the engine's KV fill where the backend reports it. Turn it off for the single percentage bar |
 | Show Fleet Energy | true | Overview card with rolling fleet power estimates (the Fleet energy page is always in the sidebar) |
@@ -1183,17 +1246,18 @@ Gear icon in the header, or `GET`/`PUT` `/api/settings`:
 | Save benchmark debug traces | false | Store prompts, HTTP ids and GPU samples in bench history (larger files) |
 | Prometheus metrics | false | Serve `GET /metrics` for Prometheus / Grafana (see [Prometheus](#prometheus)); `404` while off |
 | Intel Arc VRAM via sudo (`intelVramSudo`) | false | Read exact Intel Arc VRAM use through `sudo -n cat` on pinned debugfs files (see [Intel Arc GPUs](#intel-arc-gpus)); off shows the PCI BAR size and runs no sudo |
-| Metrics history (`metricsHistory`) | false | Keep 48 h of 1-minute and 30 days of 15-minute history per unit (GPU, memory headroom, CPU, RAM, network, LLM tok/s and KV) and show it in a History panel at the bottom of each unit's page (also `GET /api/sparks/:id/history`). The panel polls every 30 s only while it is on screen. Readings are gaps, not zeros, while a unit is offline or a collection is failed or older than 3 × the poll interval (at least 15 s). Stored in `config/metrics-history.json` (at most ~1 MB per unit, +~0.3 MB per LLM port), saved every 5 min and on shutdown; nothing is recorded or written while off |
+| Metrics history (`metricsHistory`) | false | Keep 48 h of 1-minute and 30 days of 15-minute history per unit (GPU, memory headroom, CPU, RAM, network), plus 24 h of 5-minute and 30 days of 1-hour raw LLM history per endpoint (tok/s, queue, KV, counters; request-time series are derived when queried), and show it in a History panel at the bottom of each unit's page (also `GET /api/sparks/:id/history`). The panel polls every 30 s only while it is on screen. Readings are gaps, not zeros, while a unit is offline or a collection is failed or older than 3 × the poll interval (at least 15 s). Stored in `config/metrics-history.json` (at most ~1 MB per unit, +~0.3 MB per LLM port), saved every 5 min and on shutdown; nothing is recorded or written while off |
 | Alert notifications (`alertsEnabled`) | false | Notify ntfy / Discord / Slack / a webhook about Health findings and Overview exceptions (see [Alert notifications](#alert-notifications)); while off nothing is evaluated or sent |
 | MQTT publishing | false | Publish the activity feed, per-unit availability and readings to an MQTT broker as they change (see [MQTT](#mqtt)); broker URL, username and topic prefix are set in the same dialog |
 | Home Assistant discovery | false | Publish retained MQTT discovery configs so Home Assistant creates the devices and sensors itself (see [Home Assistant](#home-assistant)) |
 | API Keys page (`apiKeysEnabled`) | false | Read-only page of LiteLLM virtual keys through a host-side bridge (see [API Keys](#api-keys)); while off there is no navigation entry and `/api/apikeys/*` answers `404` |
 | Session age (`occupancyMaxAgeMs`) | 12 hours | Hide harness sessions older than this. Settings offers 1 hour through 14 days. A missing or out-of-range value becomes 12 hours. There is no unlimited value |
 | GPU temperature alerts (`healthTempWarnC`, `healthTempCriticalC`) | 85, 90 | °C at which the Health finding for a hot GPU warns and turns critical; Alert notifications use the same limits. Each is a number from 40 to 110 and the warning must be lower than critical, otherwise the save is refused (`400` from `PUT /api/settings`). The values apply to every unit and to NVIDIA cards only, as before |
+| Unified memory alert (`healthMemWarnGb`) | 3.0 | Available unified memory (GB) below which the Health finding warns; Alert notifications use the same limit. Must be a number from 1.5 to 64 and higher than the fixed 1.5 GB critical threshold, otherwise the save is refused (`400` from `PUT /api/settings`). The critical finding stays at 1.5 GB. A **Reset to Default** button restores 3.0 |
 
 ### Harness sessions
 
-Each LLM card can list sessions from OpenClaw, OpenCode, oh-my-pi, Hermes and DeepSeek Harness. One occupancy helper runs on the machine that has those tools. The dashboard does not open an ACP connection per session and does not spawn a bridge per poll. It stores the helper URL and bearer token, then reads that helper's cache.
+Each LLM card can list sessions from OpenClaw, OpenCode, oh-my-pi, Hermes, DeepSeek Harness and Pi. One occupancy helper runs on the machine that has those tools. The dashboard does not open an ACP connection per session and does not spawn a bridge per poll. It stores the helper URL and bearer token, then reads that helper's cache.
 
 Open the wizard from **Settings → Harness sessions**, the command palette (**Set up harness sessions**), or **+ Harness** on an empty LLM card. Pick the harnesses, the helper URL and token, and a route for each harness (Spark, port, optional directory prefix). **Check connection** reports coverage and a session count. It does not show session titles, install packages, or start an agent. If the helper rejects the token, the wizard says so. That response does not open the dashboard's own access-token dialog.
 
@@ -1202,11 +1266,13 @@ On the helper machine:
 ```bash
 OCCUPANCY_BIND=127.0.0.1 \
 OCCUPANCY_TOKEN="$(openssl rand -hex 32)" \
-OCCUPANCY_ADAPTERS=openclaw,opencode,omp,hermes,dsh \
+OCCUPANCY_ADAPTERS=openclaw,opencode,omp,hermes,dsh,pi \
 node scripts/occupancy-helper/index.js
 ```
 
-`OCCUPANCY_ADAPTERS` lists only the harnesses you enabled. Hermes reads `HERMES_STATE_DIR` (it does not launch `hermes-acp`, because that list path can write). DeepSeek Harness reads `DSH_WEB_URL` (default `http://127.0.0.1:3080`) and `DSH_WEB_TOKEN` when its web gate requires a launch token. DSH accepts that token only as a query string, so the adapter sends it only to a loopback `http` URL or an `https` URL and reports DSH unavailable rather than put the token on a cleartext remote connection. A helper bound to anything other than loopback requires `OCCUPANCY_TOKEN`, and it refuses `0.0.0.0` and `::`. A helper hostname that is not loopback must be listed in `SPARKDASH_HELPER_HOSTS`.
+`OCCUPANCY_ADAPTERS` lists only the harnesses you enabled. Hermes reads `HERMES_STATE_DIR` (it does not launch `hermes-acp`, because that list path can write). DeepSeek Harness reads `DSH_WEB_URL` (default `http://127.0.0.1:3080`) and `DSH_WEB_TOKEN` when its web gate requires a launch token. DSH accepts that token only as a query string, so the adapter sends it only to a loopback `http` URL or an `https` URL and reports DSH unavailable rather than put the token on a cleartext remote connection. Pi reads `$XDG_RUNTIME_DIR/pi-sparkdash-occupancy` (override with `OCCUPANCY_PI_STATE_DIR`). A helper bound to anything other than loopback requires `OCCUPANCY_TOKEN`, and it refuses `0.0.0.0` and `::`. A helper hostname that is not loopback must be listed in `SPARKDASH_HELPER_HOSTS`.
+
+Pi is native: install the optional extension in [`agents/pi`](agents/pi/README.md) in Pi, and the helper reads the metadata files it writes. Pi has no folder route. A session is placed on a card only when the request it is making goes to that card's endpoint: the base URL's host and port must be the Spark and LLM port the card monitors, and the model must be the model that card reports. A session using a cloud model, or a local endpoint sparkDash does not monitor, stays off the cards. A loopback destination belongs to the helper's own host, so a Pi session on another Spark that calls its own `localhost` lands on that Spark, or nowhere, and never on the dashboard host's Spark. A file left by a crashed Pi process stops counting after two minutes, and it neither uses up the adapter's session capacity nor makes the adapter unavailable. One refresh scans a bounded number of directory entries, and live sessions found are kept even when that scan is truncated.
 
 A missing ACP command marks that adapter unavailable while the helper keeps serving its cache. Adapter subprocesses keep their harness configuration but do not receive `OCCUPANCY_TOKEN`. ACP stdout frames are capped at 2,000,000 bytes, including unfinished lines; exceeding the cap closes that bridge and retains any previous rows as stale. Diagnostic RPC history retains only the latest 64 method names.
 
@@ -1216,7 +1282,7 @@ DSH refreshes have one 8-second budget for headers, bodies and optional model lo
 
 Each dashboard helper request has an 8-second deadline, including its response body. Disconnects, oversized responses and malformed occupancy replies fail that helper's refresh. Replies must carry the helper's existing version-1 envelope (`schemaVersion`, numeric `observedAt`, `adapters`, and `rows`). Dashboard snapshots use cached helper configuration; a corrupt config keeps the last valid configuration until repaired, logs a warning, and cannot be overwritten through helper mutations.
 
-ACP rows are metadata only: they can look recent, and they are never labeled Generating or Stalled. Those labels are reserved for Hermes and DeepSeek Harness when the adapter itself reports a running session. A row with no timestamp stays in the list and stays unlabeled. Sessions with no matching route stay off the cards.
+ACP rows are metadata only: they can look recent, and they are never labeled Generating or Stalled. Those labels are reserved for Hermes and DeepSeek Harness when the adapter itself reports a running session, and for Pi when an open, matched request has produced a recognised delta within ten seconds. A row with no timestamp stays in the list and stays unlabeled. Sessions with no matching route stay off the cards.
 
 ### Environment variables
 
@@ -1228,6 +1294,7 @@ Copy `.env.example` to `.env` if needed:
 | `SPARKDASH_TOKEN` | _(empty)_ | Bearer token. When set, it is required for every mutation and WebSocket connection, and for REST reads on a non-loopback bind. The browser prompts for it when needed (Settings → Access token to change it). |
 | `SPARKDASH_ALLOW_OPEN_REMOTE` | `1` | Unset, empty, or `1`: a non-loopback bind without `SPARKDASH_TOKEN` stays open. `0`: refuse to start without a token (fail closed). |
 | `SPARKDASH_ALLOWED_HOSTS` | _(empty)_ | Only for a reverse proxy on a custom domain: comma-separated names a loopback bind should also answer to. `localhost`, IP addresses, this machine's hostname and its Tailscale name work without it. |
+| `SPARKDASH_UPDATE_CHECK` | _(empty)_ | Set to `off` (`0`, `false`, `no` also work) to disable the dashboard's outbound check for a newer upstream version. Unset keeps the check on. |
 | `SPARKDASH_MQTT_PASSWORD` | _(empty)_ | Password for the MQTT broker configured in Settings → MQTT (the URL and username live in `settings.json`). Read once at startup. |
 | `SPARKDASH_HA_TOKEN` | _(empty)_ | Long-lived Home Assistant access token for [power meters](./docs/POWER-METERS.md) (the URL and outlets live in `config/power-meters.json`). Read once at startup. |
 | `SPARKDASH_APIKEYS_BRIDGE_SOCKET` | _(empty)_ | Unix socket of the API keys bridge (see [API Keys](#api-keys)). Read once at startup. |
@@ -1249,6 +1316,7 @@ Copy `.env.example` to `.env` if needed:
 | `POLL_INTERVAL_TAILSCALE` | `30000` | Tailnet probe poll (ms) |
 | `TAILSCALE_PROBE_TIMEOUT_MS` | `8000` | Timeout for `tailscale status --json` (ms) |
 | `POLL_INTERVAL_ATTIC` | `15000` | Display-carveout probe poll (ms) |
+| `POLL_INTERVAL_DRIVES` | `60000` | NAS survey poll (ms) when a NAS unit sets no `drivePollSeconds` |
 | `ATTIC_PROBE_TIMEOUT_MS` | `8000` | Timeout for the display-carveout probe (ms) |
 | `POLL_INTERVAL_NVERR` | `60000` | Incremental kernel journal reads for NV_ERR, Xid and OOM counters (ms), after the initial backfill |
 | `HERMES_UPDATE_TIMEOUT_MS` | `600000` | Hard timeout for running `hermes update` over SSH (ms) |
@@ -1260,6 +1328,7 @@ Copy `.env.example` to `.env` if needed:
 | `SSH_IDENTITY_FILE` | _(unset)_ | Path **inside the process** to a private key (`ssh -i`). Use when the bind-mount is not a default OpenSSH name. |
 | `MACMON_PATH` | _(unset)_ | macOS units: path to [macmon](https://github.com/vladkens/macmon) on the Mac, when it is not in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin` or the SSH PATH. macmon (no sudo) supplies CPU / GPU usage, temperatures, RAM and system power for Mac units. |
 | `SSH_CONTROL_PERSIST_SECONDS` | `60` | Idle SSH transport persistence in seconds, capped at `3600`. Set to `0` to disable multiplexing. |
+| `SSH_CONNECT_TIMEOUT` | `5` | SSH handshake budget in seconds, clamped to 2–120. Raise it for a unit reached over a Tailscale DERP relay: with no direct path, each hop can spend 300–900 ms, so the 5 s default intermittently loses the handshake and the unit flaps online/offline. Docker compose passes it through; set it in `.env`. |
 | `MAX_ACTIVE_BENCH_JOBS` | `2` | Benchmarks (decode, prefill, quality) that may run at the same time across the whole fleet; each unit still runs one at a time. Clamped to 1–32. A start above the cap is refused with 429. Docker compose passes it through; set it in `.env`. |
 | `FLEET_ENERGY_JSON_PATH` | `config/fleet-energy.json` | Rolling fleet-energy persistence path |
 | `FLEET_ENERGY_MONTHLY_JSON_PATH` | `config/fleet-energy-monthly.json` | Permanent monthly energy archive |
@@ -1287,6 +1356,7 @@ For compatibility, `SSH_CONTROL_PERSIST` is accepted as a seconds-based fallback
    - **Apple Silicon Mac** — a Mac monitored over SSH with macOS tools, optionally through the [Mac node agent](agents/macos/README.md) for runtime detection; see [Mac units](#mac-units).
    - **Dedicated GPU host** — any Linux machine with an NVIDIA GPU. It is monitored exactly like a Spark (SSH + `nvidia-smi`) but is **not** reported as a DGX Spark: the header shows a detected hardware summary (GPU model, CPU, RAM) instead of fixed GB10 specs, and the page shows separate **RAM** and **VRAM** panels (VRAM from `nvidia-smi`, RAM from system memory). On the unit page, RAM → Network → Storage stack in the right column with GPU filling the left column. A host with **more than one GPU** needs nothing extra: every card `nvidia-smi` lists is collected, the header names them all, the GPU panel shows a block per card, and `metrics.gpu` stays the aggregate (hottest / busiest card, summed power and VRAM) with the per-card detail under `gpu.gpus[]`.
    - **Windows PC with an NVIDIA GPU** — a Windows machine with the OpenSSH Server and the NVIDIA driver; see [Windows PCs](#windows-pcs). Always a remote unit; no model launchers, CPU temperature or Hermes / Tailnet checks.
+   - **NAS** — a GPU-less Linux NAS (Synology DSM, UGOS Pro, or generic): read-only monitoring over SSH with no agent — reachability, uptime, CPU, memory, volumes, network, and per-drive temperature / SMART health where the platform exposes a read-only interface (Unknown when it does not). No GPU panel, model launchers or benchmarks; LLM probing is off by default. See [NAS units](#nas-units).
 3. Set **Name** and choose whether this is **This host**. Local units do not require a LAN IP or SSH; their optional LAN IP enables browser links. On a dedicated GPU host it also directs Wake-on-LAN. Remote units require a LAN IP/host, SSH user, and key or password. Key auth in Docker needs a key mounted into the container (see Quick start).
    - **LLM host** (optional, `llmHost` in the unit's config): when the model API listens on one specific address of a multi-interface Spark, pin it here; probes and benchmarks then use it instead of the LAN IP (SSH keeps using the SSH host). An unreachable `llmHost` is never tunnelled to the SSH host's loopback.
 4. **Test** shows pass/fail/skipped for host collectors/SSH and each enabled service (LLM, ComfyUI, Hermes Agent, Tailnet). Every enabled capability must pass; disable an unavailable optional service before saving if it should not be monitored.
@@ -1552,6 +1622,12 @@ The source is read at most once per 5 seconds, shared between dashboard viewers.
 
 **In flight includes queued, prefill and decoding HTTP requests.** It is not the number of active GPU slots, does not distinguish engine queueing, and does not measure per-key token throughput. This card needs an external sanitized activity source; an unmodified model server without that source remains unchanged.
 
+## JSON training progress
+
+Opt-in, read-only reporting for training workers. Set `TRAINING_PROGRESS_ENABLED=1` and explicitly configure output folders with `TRAINING_PROGRESS_ROOTS='["/srv/training/example-run"]'`. Each folder supplies one `training-progress.json`; the collector does not search subfolders or parse framework logs. The **Training** page displays the worker's reported stages, counters, metrics and remaining time, with explicit unknown/stale/unavailable readings. Worker timestamps determine freshness and bounded retention; successful polling does not make an abandoned report current.
+
+The module defaults off with no roots. It does not launch jobs, infer ETA, compare checkpoints or allocate resources. See [the document contract and limits](server/training/README.md) and [the synthetic worker example](examples/training-json/). Python 3 is required for the local/SSH reader; container roots are paths visible to the collection process. Windows collection is unsupported in this first slice.
+
 ## Contributing
 
 Contributions are welcome. Conventions:
@@ -1566,9 +1642,11 @@ Contributions are welcome. Conventions:
 
 Settings → Language switches immediately between English and 简体中文, remembers the choice in this browser (`sparkdash-locale`) and updates `<html lang>`. It applies without Save and preserves pending settings edits. A supported stored preference takes precedence over the browser language; unsupported languages fall back to English. Simplified Chinese tags and the earlier `zh-Hans` preference map to `zh-CN`; Traditional Chinese is not supported yet. Switching still works for the current page when browser storage is blocked.
 
-The translated surfaces include the foundation's Settings rows and embedded browser-alert controls; desktop and mobile navigation, command palette, theme controls, connection/error banners, open-access warning and install prompt; the Overview page with its unit cards, fleet metrics, activity/alert controls and inline actions; the Spark detail page, including the GPU, CPU, system RAM and unified-memory panels, GPU history-chart controls, the shared process table, the LLM live panel (metrics/help, port/API-key settings, benchmark entry controls and sessions), LLM history/daily charts and cumulative token tables, headers/actions, storage, network, RoCE, Tailscale, ComfyUI, metric history, model scripts/launcher and Hermes update controls; fleet reports (token totals, cost comparison, energy and monthly archives, temperature charts, activity filters/exports and kiosk presentation); device setup (Add/Edit Spark, per-unit GPU clock controls, Harness setup, alert configuration and access-token dialogs); Decode, Prefill, Quality and Tool Eval benchmark workflows with their generated share cards; and the embedded and full-screen Showcase views. Language changes preserve drafts, selected ranges, filters, chart geometry, pending requests and token accounting. Raw server events and diagnostics, user-supplied names, device/interface identifiers, model names, commands, prompts, streamed output and stable option/metric IDs remain unchanged. See [UI localization coverage](docs/I18N-COVERAGE.md) for merged, pending and unwired slices. Server settings and other users' language preferences are unaffected.
+The translated surfaces include the foundation's Settings rows and embedded browser-alert controls; desktop and mobile navigation, command palette, theme controls, connection/error banners, open-access warning and install prompt; the Overview page with its unit cards, fleet metrics, activity/alert controls and inline actions; the Spark detail page, including the GPU, CPU, system RAM and unified-memory panels, GPU history-chart controls, the shared process table, the LLM live panel (metrics/help, port/API-key settings, benchmark entry controls and sessions), LLM history/daily charts and cumulative token tables, headers/actions, storage, network, RoCE, Tailscale, ComfyUI, metric history, model scripts/launcher and Hermes update controls; fleet reports (token totals, cost comparison, energy and monthly archives, temperature charts, activity filters/exports and kiosk presentation); device setup (Add/Edit Spark, per-unit GPU clock controls, Harness setup, alert configuration and access-token dialogs); Decode, Prefill, Quality and Tool Eval benchmark workflows with their generated share cards; and the embedded and full-screen Showcase views. Language changes preserve drafts, selected ranges, filters, chart geometry, pending requests and token accounting. Raw expanded server events and unknown diagnostics, user-supplied names, device/interface identifiers, model names, commands, prompts, streamed output and stable option/metric IDs remain unchanged. See [UI localization coverage](docs/I18N-COVERAGE.md) for merged, pending and unwired slices. Server settings and other users' language preferences are unaffected.
 
-`src/i18n/index.ts` owns one i18next/react-i18next instance, initialized by `src/main.tsx` before React mounts. The `settings`, `language`, `shell`, `overview`, `spark`, `activity`, `statistics`, `devices`, `hardware`, `shareCards`, `toolMessages`, `tooleval`, `benchmarks` and `showcase` catalogs are bundled eagerly. English JSON in `src/locales/en/` is the source of truth and fallback; `src/locales/zh-CN/` mirrors each page or namespace. Add future namespace imports and resources to this same loader.
+Known API responses, health findings and activity summaries also carry optional locale-neutral display descriptors. They render in the selected language without changing legacy text, stored records, action values or raw expanded diagnostics. Descriptor output is shallow and bounded to three entries and 16 KiB UTF-8 JSON.
+
+`src/i18n/index.ts` owns one i18next/react-i18next instance, initialized by `src/main.tsx` before React mounts. The `settings`, `language`, `shell`, `overview`, `spark`, `activity`, `statistics`, `devices`, `hardware`, `shareCards`, `toolMessages`, `tooleval`, `benchmarks`, `showcase`, `apiKeys`, `training`, `storage` and `serverMessages` catalogs are bundled eagerly. English JSON in `src/locales/en/` is the source of truth and fallback; `src/locales/zh-CN/` mirrors each page or namespace. Add future namespace imports and resources to this same loader.
 
 Use `const { t } = useTranslation("settings")` with static keys such as `t("dialog.save")`. Add the English entry first, then its translation. Use plain i18next interpolation (`"Hello, {{name}}"`) and ordinary plural keys (`items_one` / `items_other` with a numeric `count`); there is no ICU plugin or `intl-messageformat`. React escapes rendered text. Keep IDs, settings values and raw diagnostics separate from display text, and store stable message reasons rather than translated strings so feedback updates on language changes.
 

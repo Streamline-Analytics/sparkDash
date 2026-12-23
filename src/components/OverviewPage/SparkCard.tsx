@@ -1,12 +1,14 @@
-import { PlatformBadge, gapFor, honestValue } from "../ui/platform";
+import { PlatformBadge, gapFor, honestValue, useThrottleDetail } from "../ui/platform";
 import { RuntimeChips } from "../ui/RuntimeChips";
 import { memo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import type { GpuDevice, SparkSnapshot } from "../../api/types";
+import type { GpuDevice, NasDrive, SparkSnapshot } from "../../api/types";
+import { classifyUpsStatus, driveTempTone } from "../../shared/nasDefaults";
 import { resolveSparkRole } from "../../api/sparkRole";
 import { usableHead } from "../../shared/sparkHead";
 import { wakeSpark } from "../../api/client";
 import { backendLabel } from "../../shared/llmBackends";
+import { measuredGenerationTps } from "../../shared/llmRate";
 import { formatDiskSize, formatMb } from "../../shared/formatBytes";
 import { shortProcessName } from "../../shared/processName";
 import { shortGpuName } from "../../shared/gpuName";
@@ -18,6 +20,8 @@ import { idToPath } from "../../constants";
 import { VramBreakdownBar } from "../ui/VramBreakdownBar";
 import { MacPhysicalMemoryBar } from "../ui/MacPhysicalMemoryBar";
 import { HEADROOM_THRESHOLDS_MB, computeVramBreakdown, memoryModelFor, type VramBreakdownContext } from "../../shared/vramBreakdown";
+import { formatPeakWatts, powerPeakPercent } from "../../shared/powerPeak";
+import { usePowerPeak } from "../../hooks/usePowerPeak";
 import { ImageIcon, PowerOnIcon } from "../ui/icons";
 import { formatCtx } from "./fleetStats";
 import { ModelLauncher } from "./ModelLauncher";
@@ -88,7 +92,9 @@ function Bar({
 function GpuCardBar({ card, fmtTemp }: { card: GpuDevice; fmtTemp: (c: number) => string }) {
   const { t } = useTranslation("overview");
   const avail = card.metricAvailability;
-  const vramKnown = avail?.vramUsed !== false && avail?.vramTotal !== false && card.vram.total > 0;
+  const vramTotalKnown = avail?.vramTotal !== false && card.vram.total > 0;
+  const vramUsedKnown = avail?.vramUsed !== false;
+  const vramKnown = vramUsedKnown && vramTotalKnown;
   const vramPct = card.vram.percentage;
   const hot = !!(card.throttle?.thermal || card.throttle?.hwSlowdown) || card.temperature >= 80;
   const power =
@@ -97,7 +103,7 @@ function GpuCardBar({ card, fmtTemp }: { card: GpuDevice; fmtTemp: (c: number) =
     <Bar
       label={t("card.gpuVram", { index: card.physicalIndex ?? card.index })}
       title={shortGpuName(card.name) || undefined}
-      caption={vramKnown ? `${fmtStorage(card.vram.used, false)} / ${fmtStorage(card.vram.total, true)}` : "—"}
+      caption={vramKnown ? `${fmtStorage(card.vram.used, false)} / ${fmtStorage(card.vram.total, true)}` : vramTotalKnown ? `— / ${fmtStorage(card.vram.total, true)}` : "—"}
       pct={vramKnown ? vramPct : 0}
       color={vramPct >= 90 ? "var(--color-danger)" : vramPct >= 85 ? "var(--color-warning)" : "var(--color-info)"}
       footer={
@@ -135,13 +141,27 @@ function SparkCardImpl({
   temperatureUnit: Unit;
   onSelect?: (id: string) => void;
 }) {
-  const { t } = useTranslation("overview");
+  const { t, i18n } = useTranslation("overview");
+  const { t: hardwareT } = useTranslation("hardware");
   const gpu = spark.metrics.gpu;
   const um = spark.metrics.unifiedMemory;
+  const memoryModel = memoryModelFor(spark.kind, spark.platform, um);
   const online = spark.online;
+  // A NAS has no GPU: its card shows RAM/CPU instead of the VRAM/GPU rows.
+  const isNas = spark.kind === "nas";
   const role = resolveSparkRole(spark);
   const llmList = Array.isArray(spark.metrics.llm) ? spark.metrics.llm : [];
-  const llmIdx = llmList.findIndex((l) => l.available);
+  // Several independent LLM ports can be live on one host: show the busiest available one, else the first.
+  let llmIdx = llmList.findIndex((l) => l.available);
+  let bestTps = 0;
+  llmList.forEach((l, i) => {
+    if (!l.available) return;
+    const tps = measuredGenerationTps(l) ?? 0;
+    if (tps > bestTps) {
+      bestTps = tps;
+      llmIdx = i;
+    }
+  });
   const llm = llmIdx >= 0 ? llmList[llmIdx] : null;
   const [wakeMsg, setWakeMsg] = useState<WakeMessage>(null);
   const [waking, setWaking] = useState(false);
@@ -152,13 +172,18 @@ function SparkCardImpl({
   const fmtTemp = (c: number) => `${temperatureUnit === "fahrenheit" ? toF(c) : Math.round(c)}${unitSuffix}`;
   const tempMax = temperatureUnit === "fahrenheit" ? 212 : 100;
   const tempVal = temperatureUnit === "fahrenheit" ? toF(tempRaw) : tempRaw;
-  const memPct = gpu?.vram?.percentage ?? um?.percentage ?? 0;
-  const memUsed = gpu?.vram?.used ?? um?.used ?? 0;
-  const memTotal = gpu?.vram?.total ?? um?.total ?? 0;
-  const memAvail = gpu?.vram?.available ?? um?.available ?? 0;
+  // The pool view only replaces the driver view on unified-memory *hosts* (an AMD APU
+  // carve-out would otherwise read as a 1 GB VRAM bar). Spark and Mac units keep the
+  // gpu.vram reading in the single-bar fallback; the server stamps memoryModel.
+  const unified = memoryModel === "unified" && spark.kind === "host" && um && um.total > 0 ? um : null;
+  const memPct = unified?.percentage ?? gpu?.vram?.percentage ?? um?.percentage ?? 0;
+  const memUsed = unified?.used ?? gpu?.vram?.used ?? um?.used ?? 0;
+  const memTotal = unified?.total ?? gpu?.vram?.total ?? um?.total ?? 0;
+  const memAvail = unified?.available ?? gpu?.vram?.available ?? um?.available ?? 0;
   const vramAvailable = gpu?.metricAvailability?.vramUsed !== false && gpu?.metricAvailability?.vramTotal !== false;
   const breakdown = gpu && vramAvailable && vramContext ? computeVramBreakdown(gpu.vram, gpu.processes, vramContext) : null;
   const throttle = gpu?.throttle;
+  const throttleDetail = useThrottleDetail(throttle?.detail);
   const slowed = !!(throttle?.thermal || throttle?.hwSlowdown);
   const hot = slowed || tempRaw >= 80;
 
@@ -175,6 +200,11 @@ function SparkCardImpl({
   const cpuPower = cpuMetrics && (cpuMetrics.draw > 0 || cpuMetrics.tdp > 0) ? { draw: cpuMetrics.draw, tdp: cpuMetrics.tdp } : null;
   const cpuPowerPct = cpuPower && cpuPower.tdp > 0 ? (cpuPower.draw / cpuPower.tdp) * 100 : 0;
   const power = gpu?.power;
+  // Apple publishes no power limits, so a Mac's bars scale to the highest draw
+  // seen instead (see shared/powerPeak.ts). NVIDIA hosts keep draw / limit.
+  const macGpuPower = spark.kind === "mac" ? (power?.draw ?? 0) : 0;
+  const gpuPeak = usePowerPeak(spark.id, "gpu", macGpuPower);
+  const cpuPeak = usePowerPeak(spark.id, "cpu", cpuMetrics?.draw ?? 0);
   // Mac units: a metric the node cannot measure (powermetrics needs root) is a
   // declared gap, never a 0.
   const macNoPowermetrics = spark.kind === "mac" && gpu?.powermetricsAvailable === false;
@@ -189,10 +219,11 @@ function SparkCardImpl({
       : null;
   const macPower =
     spark.kind === "mac"
-      ? honestValue(spark, "gpu.power", `${power?.draw ?? 0} W · sys ${power?.systemDraw ?? 0} W`, {
+      ? honestValue(spark, "gpu.power", `${power?.draw ?? 0} W`, {
           fallbackForNonDgx: macNoPowermetrics,
         })
       : null;
+  const macSystemPower = spark.kind === "mac" ? power?.systemDraw ?? 0 : 0;
   const powerPct = power && power.limit > 0 ? (power.draw / power.limit) * 100 : 0;
   // A multi-card host gets one bar per card (its VRAM, with load, temperature and power under it) in place of
   // the GPU rows: the aggregate is the busiest card's usage and the summed VRAM, which hides a model split
@@ -200,7 +231,11 @@ function SparkCardImpl({
   const cards = gpu?.gpus && gpu.gpus.length > 1 ? gpu.gpus : null;
 
   // The same "main disk" as the Storage Manager's card and summary (shared policy: "/" first, never /boot/efi).
-  const rootDisk = mainFilesystem(spark.metrics.storage, metricsView);
+  // A NAS keeps its OS on a small "/" (DSM: an 8 GB system partition); its data volume is the main disk.
+  const storageRows = Array.isArray(spark.metrics.storage) ? spark.metrics.storage : [];
+  const rootDisk =
+    (spark.kind === "nas" ? mainFilesystem(storageRows.filter((d) => d.label !== "/"), metricsView) : null) ??
+    mainFilesystem(spark.metrics.storage, metricsView);
 
   const comfy = spark.comfyMonitoring ? spark.metrics?.comfy : undefined;
   const hermes = spark.hermes;
@@ -278,7 +313,7 @@ function SparkCardImpl({
         ? t("card.vramInUseWithHolders", { holders: gpuHolders.join(", "), memory: formatMb(memUsed), usage: Math.round(usage) })
         : t("card.vramInUse", { memory: formatMb(memUsed), usage: Math.round(usage) })
       : null;
-  const showLauncher = role !== "worker" && !llm && !spark.llmMovedTo && spark.llmMonitoring !== false && spark.platform !== "windows";
+  const showLauncher = role !== "worker" && !llm && !spark.llmMovedTo && spark.llmMonitoring !== false && spark.platform !== "windows" && spark.kind !== "nas";
 
   const showTps = role !== "worker" && !!llm;
   const isStrata = llm?.backend === "strata";
@@ -302,21 +337,124 @@ function SparkCardImpl({
     parallel != null && llm?.requestsRunning != null ? t("card.parallelRequests", { count: parallel }) : undefined;
   // TensorFold's shared cache: how much of the pool is reserved and how much is kept, from the
   // engine's own accounting. Absent for engines or builds that report no cache group.
-  const cache = llm?.cache?.pool ? llm.cache : null;
-  const cacheCapacity = cache?.pool?.capacityPositions ?? 0;
+  const cache = llm?.cache;
+  const pool = cache?.pool;
+  const cacheCapacity = pool?.capacityPositions ?? 0;
   const cachePct = (n: number) => (cacheCapacity > 0 ? Math.round((n / cacheCapacity) * 100) : 0);
-  const cacheChip = cache
-    ? `${cachePct(cache.pool!.activeReservedPositions)}% active · ${cachePct(cache.pool!.retainedPrefixPositions)}% kept`
+  const cacheChip = pool
+    ? t("card.cacheChip", { active: cachePct(pool.activeReservedPositions), kept: cachePct(pool.retainedPrefixPositions) })
     : null;
-  const cacheChipTitle = cache
-    ? `Shared pool ${cache.pool!.capacityPositions.toLocaleString()} positions, ${cache.contextLimitPositions?.toLocaleString() ?? "?"} per request, ${cache.streamCapacity ?? "?"} streams; ` +
-      `snapshot store ${cache.promptState?.enabled ? `${cache.promptState.heldBytes ?? 0} of ${cache.promptState.budgetBytes ?? 0} bytes` : "not reported"}`
+  const cacheChipTitle = cache && pool
+    ? t("card.cacheChipTitle", {
+        capacity: pool.capacityPositions.toLocaleString(i18n.resolvedLanguage),
+        context: cache.contextLimitPositions?.toLocaleString(i18n.resolvedLanguage) ?? "?",
+        streams: cache.streamCapacity ?? "?",
+        store: cache.promptState?.enabled
+          ? t("card.cacheStoreBytes", { held: cache.promptState.heldBytes ?? 0, budget: cache.promptState.budgetBytes ?? 0 })
+          : t("card.cacheStoreUnreported"),
+      })
     : undefined;
+
+  const nas = isNas ? (spark.metrics.nas ?? null) : null;
+  const nasArrayChip = (() => {
+    if (!nas || nas.arrays.length === 0) return null;
+    const syncing = nas.arrays.find((a) => a.sync != null);
+    const degraded = nas.arrays.some((a) => a.degraded);
+    if (syncing?.sync) {
+      const action = syncing.sync.action;
+      const syncIndeterminate = syncing.sync.pending || syncing.sync.progressPct == null;
+      const text = syncIndeterminate
+        ? (() => {
+            const state = syncing.sync.pending ? t("nas.syncPending") : t("nas.syncUnknown");
+            return action === "recovery"
+              ? t("nas.arrayRebuildingState", { state })
+              : action === "resync"
+                ? t("nas.arrayResyncingState", { state })
+                : action === "check" || action === "repair"
+                  ? t("nas.arrayScrubbingState", { state })
+                  : action === "reshape"
+                    ? t("nas.arrayReshapingState", { state })
+                    : t("nas.arraySyncingState", { state });
+          })()
+        : (() => {
+            const pct = Math.round(syncing.sync.progressPct!);
+            return action === "recovery"
+              ? t("nas.arrayRebuilding", { percent: pct })
+              : action === "resync"
+                ? t("nas.arrayResyncing", { percent: pct })
+                : action === "check" || action === "repair"
+                  ? t("nas.arrayScrubbing", { percent: pct })
+                  : action === "reshape"
+                    ? t("nas.arrayReshaping", { percent: pct })
+                    : t("nas.arraySyncing", { percent: pct });
+          })();
+      // A scrub (check/repair) is routine maintenance; a rebuild or resync is not.
+      const scrub = action === "check" || action === "repair";
+      return { text, tone: degraded ? ("bad" as const) : scrub ? ("neutral" as const) : ("warn" as const) };
+    }
+    if (degraded) return { text: t("nas.arrayDegraded"), tone: "bad" as const };
+    return { text: t("nas.arrayHealthy"), tone: "good" as const };
+  })();
+  const nasDrivesChip = (() => {
+    if (!nas || nas.drives.length === 0) return null;
+    let hottest: NasDrive | null = null;
+    let worstTone: "normal" | "warn" | "bad" = "normal";
+    for (const d of nas.drives) {
+      if (d.temperatureC != null && (hottest == null || d.temperatureC > hottest.temperatureC!)) {
+        hottest = d;
+      }
+      const tone = driveTempTone(d.temperatureC, d.kind, spark.nasOptions);
+      if (tone === "bad") worstTone = "bad";
+      else if (tone === "warn" && worstTone === "normal") worstTone = "warn";
+    }
+    const text =
+      hottest?.temperatureC != null
+        ? t("nas.drivesSummary", { count: nas.drives.length, temp: fmtTemp(hottest.temperatureC) })
+        : t("nas.drivesCountOnly", { count: nas.drives.length });
+    return {
+      text,
+      tone: worstTone === "bad" ? ("bad" as const) : worstTone === "warn" ? ("warn" as const) : ("neutral" as const),
+    };
+  })();
+  const nasUpsChip = (() => {
+    const ups = nas?.ups;
+    if (!ups) return null;
+    const charge = ups.chargePct != null ? Math.round(ups.chargePct) : null;
+    const classified = classifyUpsStatus(ups);
+    if (classified.kind === "offline") {
+      return { text: t("nas.upsOffline"), tone: classified.tone };
+    }
+    if (classified.kind === "lowBattery") {
+      return {
+        text: charge != null ? t("nas.upsLowBatteryCharge", { charge }) : t("nas.upsLowBattery"),
+        tone: classified.tone,
+      };
+    }
+    if (classified.kind === "onBattery") {
+      return {
+        text: charge != null ? t("nas.upsOnBatteryCharge", { charge }) : t("nas.upsOnBattery"),
+        tone: classified.tone,
+      };
+    }
+    if (classified.kind === "bypass") {
+      return { text: t("nas.upsBypass"), tone: classified.tone };
+    }
+    if (classified.kind === "onMains") {
+      return {
+        text: charge != null ? t("nas.upsOnMainsCharge", { charge }) : t("nas.upsOnMains"),
+        tone: classified.tone,
+      };
+    }
+    return { text: ups.status.trim() || t("nas.upsUnknown"), tone: classified.tone };
+  })();
 
   const chips = (
     <div className="ov-chips">
+      {online && nasArrayChip ? <Tag tone={nasArrayChip.tone}>{nasArrayChip.text}</Tag> : null}
+      {online && nasDrivesChip ? <Tag tone={nasDrivesChip.tone}>{nasDrivesChip.text}</Tag> : null}
+      {online && nasUpsChip ? <Tag tone={nasUpsChip.tone}>{nasUpsChip.text}</Tag> : null}
       {online && throttle && slowed ? (
-        <Tag tone="warn" title={throttle.detail || t("card.gpuClockThrottled")}>
+        <Tag tone="warn" title={throttleDetail || t("card.gpuClockThrottled")}>
           {throttle.thermal ? t("card.thermalThrottle") : t("card.hardwareSlowdown")}
           {throttle.smClockMHz ? ` · SM ${(throttle.smClockMHz / 1000).toFixed(1)} GHz` : ""}
         </Tag>
@@ -373,7 +511,7 @@ function SparkCardImpl({
 
       {online ? <HealthChips findings={spark.health} /> : null}
 
-      {!online || !gpu ? (
+      {!online || (!gpu && !isNas) ? (
         <div className="ov-sc__off">
           <span>{online ? t("card.waitingForMetrics") : t("card.hostUnreachable")}</span>
           {!online && spark.kind === "host" ? (
@@ -396,7 +534,7 @@ function SparkCardImpl({
             <div className="ov-sc__stats">
               {um?.memoryPressure !== undefined ? (
                 <MacPhysicalMemoryBar memory={um} />
-              ) : cards ? (
+              ) : isNas ? null : cards ? (
                 cards.map((card) => <GpuCardBar key={card.index} card={card} fmtTemp={fmtTemp} />)
               ) : breakdown ? (
                 <VramBreakdownBar
@@ -404,16 +542,16 @@ function SparkCardImpl({
                   breakdown={breakdown}
                   showLegend
                 />
-              ) : (
+              ) : gpu ? (
                 <Bar
-                  label={gpu.vram?.total ? t("memory.vram") : t("memory.unifiedMemory")}
+                  label={unified ? t("memory.unifiedMemory") : gpu.vram?.total ? t("memory.vram") : t("memory.unifiedMemory")}
                   caption={vramAvailable && memTotal > 0 ? `${fmtStorage(memUsed, false)} / ${fmtStorage(memTotal, true)}` : "—"}
                   pct={vramAvailable ? memPct : 0}
                   color={memColor}
                   sub={memTotal > 0 && memAvail > 0 ? { label: t("card.available"), value: formatMb(memAvail) } : null}
                 />
-              )}
-              {cards ? null : (
+              ) : null}
+              {!gpu || cards ? null : (
                 <Bar
                   label={t("card.gpu")}
                   caption={gpuUsageGap ? gpuUsageGap.text : gpu.metricAvailability?.usage === false ? "—" : `${Math.round(usage)}%`}
@@ -422,7 +560,7 @@ function SparkCardImpl({
                   color={ringColor}
                 />
               )}
-              {spark.kind === "host" && um?.memoryPressure === undefined && spark.metrics.ram?.total ? (
+              {(spark.kind === "host" || isNas) && !unified && um?.memoryPressure === undefined && spark.metrics.ram?.total ? (
                 <Bar
                   label={t("card.ram")}
                   caption={`${fmtStorage(spark.metrics.ram.used, false)} / ${fmtStorage(spark.metrics.ram.total, true)}`}
@@ -430,7 +568,7 @@ function SparkCardImpl({
                   color="var(--color-info)"
                 />
               ) : null}
-              {cards ? null : (
+              {!gpu || cards ? null : (
                 <>
                   <Bar
                     label={t("card.gpuTemp")}
@@ -440,8 +578,27 @@ function SparkCardImpl({
                     color={tempColor}
                   />
                   {spark.kind === "mac" ? (
-                    // A Mac has no power limit to fill a bar against; show draw, or the declared gap.
-                    <Bar label={t("card.gpuPower")} caption={macPower!.text} title={macPower!.title} pct={0} color="var(--color-violet)" />
+                    // No power limit exists on a Mac: fill against the highest
+                    // draw seen, and keep system power as its own line rather
+                    // than glued to the GPU figure.
+                    <Bar
+                      label={t("card.gpuPower")}
+                      caption={
+                        macPower!.muted
+                          ? macPower!.text
+                          : gpuPeak > 0
+                            ? `${macPower!.text} · ${t("card.peak", { watts: Math.round(gpuPeak) })}`
+                            : macPower!.text
+                      }
+                      title={macPower!.muted ? macPower!.title : t("card.powerPeakScale", { peak: Math.round(gpuPeak) })}
+                      pct={macPower!.muted ? 0 : powerPeakPercent(power?.draw ?? 0, gpuPeak)}
+                      color="var(--color-violet)"
+                      sub={
+                        !macPower!.muted && macSystemPower > 0
+                          ? { label: t("card.systemPower"), value: `${Math.round(macSystemPower)} W` }
+                          : null
+                      }
+                    />
                   ) : (
                     <Bar
                       label={t("card.gpuPower")}
@@ -462,17 +619,25 @@ function SparkCardImpl({
                 />
               ) : null}
               {cpuPower ? (
-                // No TDP (a Mac) means no limit to fill against: show the draw alone, not "/ 0 W".
+                // A Mac publishes no CPU TDP: fill against the highest draw seen,
+                // the same peak hold as the GPU bar, rather than pct 0.
                 <Bar
                   label={t("card.cpuPower")}
-                  caption={cpuPower.tdp > 0 ? `${cpuPower.draw} / ${cpuPower.tdp} W` : `${cpuPower.draw} W`}
-                  pct={cpuPowerPct}
+                  caption={
+                    cpuPower.tdp > 0
+                      ? `${cpuPower.draw} / ${cpuPower.tdp} W`
+                      : cpuPeak > 0
+                        ? `${cpuPower.draw} W · ${t("card.peak", { watts: formatPeakWatts(cpuPeak) })}`
+                        : `${cpuPower.draw} W`
+                  }
+                  title={cpuPower.tdp > 0 ? undefined : t("card.powerPeakScale", { peak: formatPeakWatts(cpuPeak) })}
+                  pct={cpuPower.tdp > 0 ? cpuPowerPct : powerPeakPercent(cpuPower.draw, cpuPeak)}
                   color="var(--color-violet)"
                 />
               ) : null}
             </div>
           </div>
-          {showLauncher ? <ModelLauncher spark={spark} onOpen={onSelect} busy={loadingHint} busyHolders={gpuHolders.length > 0} suggestWorkerRole={suggestWorkerRole} freeMb={memTotal > 0 ? memAvail : null} lowFreeMb={HEADROOM_THRESHOLDS_MB[memoryModelFor(spark.kind, spark.platform)].low} /> : null}
+          {showLauncher ? <ModelLauncher spark={spark} onOpen={onSelect} busy={loadingHint} busyHolders={gpuHolders.length > 0} suggestWorkerRole={suggestWorkerRole} freeMb={memTotal > 0 ? memAvail : null} lowFreeMb={HEADROOM_THRESHOLDS_MB[memoryModel].low} /> : null}
           {role === "worker" ? (
             <div className="ov-launch ov-launch--worker">
               <div className="eyebrow">{t("card.workerOfLabel")}</div>
@@ -588,15 +753,15 @@ function SparkCardImpl({
               null means this transport has no inventory: show nothing rather than
               an empty row that reads as "nothing serving". */}
           {Array.isArray(spark.metrics.runtimes) ? (
-            <div className="ov-runtimes">
+            <div className="ov-runtimes" data-testid="spark-card-runtimes">
               <div className="eyebrow">
-                {spark.metrics.agentOnline === false ? "Runtimes (agent unreachable)" : "Runtimes"}
+                {spark.metrics.agentOnline === false ? hardwareT("macRuntime.runtimesAgentUnreachable") : hardwareT("macRuntime.runtimes")}
               </div>
               {spark.metrics.runtimes.length > 0 ? (
                 <RuntimeChips runtimes={spark.metrics.runtimes} />
               ) : (
                 <span className="text-muted">
-                  {spark.metrics.agentOnline === false ? "Unknown — the Mac agent is not answering" : "Nothing serving"}
+                  {spark.metrics.agentOnline === false ? hardwareT("macRuntime.runtimesAgentUnknown") : hardwareT("macRuntime.nothingServing")}
                 </span>
               )}
             </div>

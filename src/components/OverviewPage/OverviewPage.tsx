@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { energySparks } from "../../shared/deviceKind";
 import { useTranslation } from "react-i18next";
 import type { AlertInstance, SparkSnapshot } from "../../api/types";
 import { isWorkerSpark, resolveSparkRole } from "../../api/sparkRole";
@@ -364,11 +365,11 @@ export function OverviewPage({
             );
           })}
         </div>
-        <FleetKpis sparks={sparks} snapshotKey={sparks} show={kpis} />
+        <FleetKpis sparks={sparks} snapshotKey={sparks} show={kpis} temperatureUnit={temperatureUnit} />
         {showFleetEnergy || showLlmTokenTotals || showActivityFeed || showInferenceActivity ? (
         <div className="ov-side">
           {showInferenceActivity ? <InferenceTrafficCard /> : null}
-          {showFleetEnergy ? <FleetEnergyCard nodeCount={sparks.length} nodeNames={Object.fromEntries(sparks.map((s) => [s.id, s.name]))} onOpenDetails={onNavigate ? () => onNavigate(ENERGY_ID) : undefined} /> : null}
+          {showFleetEnergy ? <FleetEnergyCard nodeCount={energySparks(sparks).length} nodeNames={Object.fromEntries(energySparks(sparks).map((s) => [s.id, s.name]))} onOpenDetails={onNavigate ? () => onNavigate(ENERGY_ID) : undefined} /> : null}
           {showLlmTokenTotals ? <FleetTokenTotals onOpenDetails={onNavigate ? () => onNavigate(TOKENS_ID) : undefined} /> : null}
           {showActivityFeed ? (
             <section className="panel ov-card" aria-label={t("activity.title")}>

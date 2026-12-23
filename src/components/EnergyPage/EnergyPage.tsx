@@ -1,5 +1,7 @@
 import { RestartButton } from "../ui/RestartButton";
+import { formatClock, useHour12 } from "../../shared/timeFormat";
 import { activeTimeZone } from "../../shared/timeZone";
+import { energySparks } from "../../shared/deviceKind";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { clearFleetEnergy, fetchEnergyHistory, fetchFleetEnergy } from "../../api/client";
@@ -109,7 +111,7 @@ async function copyText(text: string): Promise<boolean> {
 }
 
 export function EnergyPage({
-  sparks,
+  sparks: allSparks,
   settings,
   onSelectSpark,
 }: {
@@ -117,7 +119,9 @@ export function EnergyPage({
   settings: Settings | null;
   onSelectSpark?: (id: string) => void;
 }) {
-  const { t } = useTranslation("statistics");
+  const { t, i18n } = useTranslation("statistics");
+  // NAS units are not energy nodes (no measured power); the server leaves them out too.
+  const sparks = useMemo(() => energySparks(allSparks), [allSparks]);
   const energyClear = [
     { id: "7d", label: t("energy.clear.7d"), ask: t("energy.clear.7dAsk"), arg: 7 * DAY_MS },
     { id: "24h", label: t("energy.clear.24h"), ask: t("energy.clear.24hAsk"), arg: DAY_MS },
@@ -151,6 +155,7 @@ export function EnergyPage({
   useVisiblePoll(loadHistory, HISTORY_POLL_MS);
   useVisiblePoll(loadLive, LIVE_POLL_MS);
 
+  const hour12 = useHour12();
   const price = settings?.energyPricePerKwh ?? null;
   const currency = settings?.energyCurrency || "$";
   const names = useMemo(() => new Map(sparks.map((s) => [s.id, s.name])), [sparks]);
@@ -168,7 +173,10 @@ export function EnergyPage({
 
   const meterStatus = usePowerMeterStatus();
   const metered = hasWall(history);
-  const meterLabel = meterStatus?.enabled ? [...new Set(meterStatus.meters.map((m) => m.label))].join(" and ") : "external power meters";
+  const meterNames = meterStatus?.enabled ? [...new Set(meterStatus.meters.map((m) => m.label))] : [];
+  const meterLabel = meterNames.length
+    ? new Intl.ListFormat(i18n.resolvedLanguage).format(meterNames)
+    : t("energy.externalMeters");
 
   const model = useMemo(() => {
     if (!history || history.membershipChanged) return null;
@@ -184,15 +192,15 @@ export function EnergyPage({
       : null;
     const summary = summarize(rows, win, nodeIds, tou ? hourPrice : price);
     const mode: "hour" | "day" = range === "24h" ? "hour" : "day";
-    const buckets = buildBuckets(rows, win, mode, tz, hourPrice);
-    const hourly = buildBuckets(rows, win, "hour", tz);
+    const buckets = buildBuckets(rows, win, mode, tz, hourPrice, i18n.language);
+    const hourly = buildBuckets(rows, win, "hour", tz, null, i18n.language);
     const powerBuckets = range === "24h" ? hourly : hourly.filter((b) => b.startMs >= floorHour(win.windowStartMs));
     const delta = previousPeriodDelta(rows, win, summary.kwh);
     // Under time of use the weekly-pace insight uses the range's average price.
     const insightPrice = tou ? (summary.cost != null && summary.kwh > 0 ? summary.cost / summary.kwh : null) : price;
-    const insights = buildInsights({ summary, buckets, rows: inRange, mode, tz, price: insightPrice, currency, nodeName: nameOf, t });
+    const insights = buildInsights({ summary, buckets, rows: inRange, mode, tz, price: insightPrice, currency, nodeName: nameOf, t, locale: i18n.language });
     return { rows, inRange, win, summary, mode, buckets, powerBuckets, delta, insights, nodeIds, wall };
-  }, [history, range, price, tou, hourPrice, currency, nameOf, tz, t]);
+  }, [history, range, price, tou, hourPrice, currency, nameOf, tz, t, i18n.language, hour12]);
 
   const colorOf = useMemo(() => {
     const map = new Map<string, string>();
@@ -274,7 +282,7 @@ export function EnergyPage({
             {metered ? t("energy.subtitleMetered", { meter: meterLabel }) : t("energy.subtitle")}
             {history ? (
               <span className="mono en-updated">
-                {" "}{t("energy.updated", { time: new Date(history.generatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", timeZone: activeTimeZone() }) })}
+                {" "}{t("energy.updated", { time: formatClock(history.generatedAt, { locale: i18n.language, timeZone: activeTimeZone() }) })}
                 <MeterChips status={meterStatus} nameOf={nameOf} />
               </span>
             ) : null}
@@ -292,6 +300,15 @@ export function EnergyPage({
             label={t("energy.reset.label")}
             choices={energyClear}
             note={t("energy.resetNote")}
+            copy={{
+              cancel: t("energy.clear.cancel"),
+              delete: t("energy.clear.delete"),
+              deleting: t("energy.clear.deleting"),
+              irreversible: t("energy.clear.irreversible"),
+              nothing: t("energy.clear.nothing"),
+              deleted: (count) => t("energy.clear.deleted", { count }),
+              failed: t("energy.clear.failed"),
+            }}
             onRun={async (ms) => {
               const { removed } = await clearFleetEnergy(ms);
               await Promise.all([loadHistory(), loadLive()]);
@@ -364,7 +381,7 @@ function EnergyBody({
   sparks: SparkSnapshot[];
   meterLabel: string;
 }) {
-  const { t } = useTranslation("statistics");
+  const { t, i18n } = useTranslation("statistics");
   const { summary, win, mode, buckets, powerBuckets, delta, insights, wall } = model;
   const metered = wall !== null;
   const tz = browserTzOffset;
@@ -408,11 +425,11 @@ function EnergyBody({
 
   const powerPoints: LinePoint[] = powerBuckets.map((b) => ({
     key: b.key,
-    label: win.range === "24h" ? b.label : `${formatShortDay(b.startMs, tz)}`,
+    label: win.range === "24h" ? b.label : formatShortDay(b.startMs, tz, i18n.language),
     title:
       b.reportingNodeCount != null && b.reportingNodeCount < total
-        ? `${formatLocalHour(b.startMs, tz)} · ${t("energy.reportingOf", { fresh: b.reportingNodeCount, total })}`
-        : formatLocalHour(b.startMs, tz),
+        ? `${b.title} · ${t("energy.reportingOf", { fresh: b.reportingNodeCount, total })}`
+        : b.title,
     value: b.avgWatts,
   }));
   // The line is drawn from whatever reported; say how few machines that was at the worst hour.
@@ -472,7 +489,7 @@ function EnergyBody({
             ) : (
               <span>{t("energy.noEarlier")}</span>
             )}
-            {metered && wall.filled >= 0.005 ? <Tag tone="warn">{pct(wall.filled, wall.filled < 0.1 ? 1 : 0)} filled</Tag> : null}
+            {metered && wall.filled >= 0.005 ? <Tag tone="warn">{t("energy.filledShare", { percent: pct(wall.filled, wall.filled < 0.1 ? 1 : 0) })}</Tag> : null}
           </div>
         </Tile>
         <Tile label={metered ? t("energy.cost") : t("energy.estimatedCost")}>
@@ -499,11 +516,11 @@ function EnergyBody({
         </Tile>
         <Tile label={t("energy.peakHour")}>
           <div className="big-num mono">{summary.peak ? Math.round(summary.peak.watts) : "—"}<small>W</small></div>
-          <div className="en-tile__sub"><span>{summary.peak ? t("energy.localTime", { time: formatLocalHour(summary.peak.atMs, tz) }) : t("energy.noFullHour")}</span></div>
+          <div className="en-tile__sub"><span>{summary.peak ? t("energy.localTime", { time: formatLocalHour(summary.peak.atMs, tz, i18n.language) }) : t("energy.noFullHour")}</span></div>
         </Tile>
         <Tile
           label={
-            <span className="flex items-center gap-1.5">
+            <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
               {t("energy.efficiency")}
               <Tag tone="neutral">{t("energy.lowerIsBetter")}</Tag>
             </span>
@@ -572,8 +589,8 @@ function EnergyBody({
                   </p>
                 </div>
                 {metered ? (
-                  <div className="legend" aria-label="Lines">
-                    <span style={{ "--c": "var(--color-info)" } as React.CSSProperties}>Wall</span>
+                  <div className="legend" aria-label={t("energy.powerLines")}>
+                    <span style={{ "--c": "var(--color-info)" } as React.CSSProperties}>{t("energy.wallLine")}</span>
                     {overlays.map((o) => (
                       <span key={o.id} style={{ "--c": o.color } as React.CSSProperties}>{o.label}</span>
                     ))}
@@ -594,7 +611,7 @@ function EnergyBody({
               <section className="panel en-panel" aria-labelledby="en-h-eff">
                 <header className="en-panel__head">
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <h2 id="en-h-eff">{t("energy.efficiency")}</h2>
                       <Tag tone="neutral">{t("energy.lowerIsBetter")}</Tag>
                     </div>
@@ -659,9 +676,9 @@ function EnergyBody({
                         </span>
                       </td>
                       <td className="mono">{formatWatts(n.avgWatts)}</td>
-                      <td className="mono" title={n.peakAtMs != null ? t("energy.localTime", { time: formatLocalHour(n.peakAtMs, tz) }) : undefined}>
+                      <td className="mono" title={n.peakAtMs != null ? t("energy.localTime", { time: formatLocalHour(n.peakAtMs, tz, i18n.language) }) : undefined}>
                         {formatWatts(n.peakWatts)}
-                        {n.peakAtMs != null ? <span className="en-table__when"> {formatLocalHour(n.peakAtMs, tz)}</span> : null}
+                        {n.peakAtMs != null ? <span className="en-table__when"> {formatLocalHour(n.peakAtMs, tz, i18n.language)}</span> : null}
                       </td>
                       <td className="mono">{pct(n.coverage, 1)}</td>
                       <td className="mono">{n.cost != null ? formatMoney(n.cost, currency) : "—"}</td>

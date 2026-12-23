@@ -762,15 +762,12 @@ export class SystemCollector {
   }
 
   _isSuccessfulCpuCollection(cpu) {
-    return (
-      Number.isFinite(cpu?.usage) &&
-      cpu.usage >= 0 &&
-      cpu.usage <= 100 &&
-      Number.isFinite(cpu?.draw) &&
-      cpu.draw > 0 &&
-      Number.isFinite(cpu?.tdp) &&
-      cpu.tdp > 0
-    );
+    // A NAS reports no CPU power (0 / 0 by design); its usage alone shows the read worked.
+    const powerOk =
+      this.spark?.kind === "nas"
+        ? cpu?.draw === 0 && cpu?.tdp === 0
+        : Number.isFinite(cpu?.draw) && cpu.draw > 0 && Number.isFinite(cpu?.tdp) && cpu.tdp > 0;
+    return Number.isFinite(cpu?.usage) && cpu.usage >= 0 && cpu.usage <= 100 && powerOk;
   }
 
   _isValidCpuStat(cpuStat) {
@@ -888,7 +885,7 @@ export class SystemCollector {
     ]);
     const nvidiaDevices = this._parseGpuLines(gpuOut ?? "");
     this._applyClockCap(nvidiaDevices, clockCapMHz);
-    const intelDevices = this._intelDevices(this._sampleIntel(intelOut, vramRead));
+    const intelDevices = this._intelDevices(this._sampleIntel(intelOut, vramRead), nvidiaDevices.length + amd.devices.length);
     const otherDevices = [...amd.devices, ...intelDevices];
     // nvidia-smi failing is normal on a host without NVIDIA; installed-but-failing next to an Intel card is not.
     const nvidiaFailed = gpuOut === null && intelDevices.length > 0 && (await this._nvidiaSmiInstalled());
@@ -998,9 +995,9 @@ export class SystemCollector {
   }
 
   /**
-   * Whether an `xe`-driver card is present, read from sysfs without spawning
-   * anything. Cached; re-checked every 10 minutes so a hot-added card is found
-   * eventually. A failed read counts as "maybe" and is not cached.
+   * Whether an Intel `xe` or `i915` card is present, read from sysfs without
+   * spawning anything. Cached; re-checked every 10 minutes so a hot-added card
+   * is found eventually. A failed read counts as "maybe" and is not cached.
    */
   _hasXeCard() {
     const c = this._intelPresent;
@@ -1015,7 +1012,8 @@ export class SystemCollector {
         for (const name of fs.readdirSync(root)) {
           if (!/^card\d+$/.test(name)) continue;
           try {
-            if (path.basename(fs.readlinkSync(path.join(root, name, "device/driver"))) === "xe") {
+            const driver = path.basename(fs.readlinkSync(path.join(root, name, "device/driver")));
+            if (driver === "xe" || driver === "i915") {
               found = true;
               break;
             }
@@ -1051,14 +1049,14 @@ export class SystemCollector {
    * card whose VRAM usage could not be read (debugfs not readable) only knows
    * its PCI BAR size.
    */
-  _intelDevices(sampled) {
+  _intelDevices(sampled, baseIndex = 0) {
     return sampled.map((d, i) => {
       const measured = d.vramSource === "debugfs";
       const used = measured ? d.vramUsedMB : 0;
       const total = d.vramTotalMB;
       return {
         index: INTEL_GPU_INDEX_OFFSET + i,
-        physicalIndex: i,
+        physicalIndex: baseIndex + i,
         name: d.name,
         uuid: null,
         vendor: "intel",
@@ -1341,7 +1339,7 @@ export class SystemCollector {
     return this._aggregateGpuDevices(this._parseGpuLines(output));
   }
 
-  /** Parse `--query-gpu=memory.used,memory.total` — one line per GPU; N/A → null. */
+  /** Parse `--query-gpu=memory.used,memory.total[,dedicated,shared]` — one line per GPU; N/A → null. */
   _parseVramLines(output) {
     return String(output ?? "")
       .trim()
@@ -1349,7 +1347,14 @@ export class SystemCollector {
       .filter(Boolean)
       .map((line) => {
         const parts = line.split(",").map((s) => s.trim());
-        return { used: this._parseSmiNumber(parts[0]), total: this._parseSmiNumber(parts[1]) };
+        const row = { used: this._parseSmiNumber(parts[0]), total: this._parseSmiNumber(parts[1]) };
+        if (parts.length >= 4) {
+          const dedicated = this._parseSmiNumber(parts[2]);
+          const shared = this._parseSmiNumber(parts[3]);
+          if (dedicated != null) row.dedicated = dedicated;
+          if (shared != null) row.shared = shared;
+        }
+        return row;
       });
   }
 
@@ -1823,6 +1828,9 @@ export class SystemCollector {
       if (/^loop|^sr/.test(name)) continue;
       if (mount.includes("/boot/efi") || mount.includes("/snap/")) continue;
       if (PSEUDO.has(fstype)) continue;
+      // `lsblk` lists the swap partition as `[SWAP]`, which is not a mount point:
+      // `statfs` on it fails and the poll logs a storage error every cycle.
+      if (mount === "[SWAP]" || fstype === "swap") continue;
 
       const displayMount = this._displayMountLabel(mount);
       const isDisabled =
@@ -2203,7 +2211,7 @@ export class SystemCollector {
       const amdDevices = legacy ? [] : parseAmdSmiMetrics(amdMetrics, amdLimits)
         .map((device) => ({ ...device, index: AMD_GPU_INDEX_OFFSET + device.index }));
       // Probe output only exists in the section format; legacy fixtures carry no Intel data.
-      const intelDevices = this._intelDevices(this._sampleIntel(legacy ? "" : intelOut, vramRead));
+      const intelDevices = this._intelDevices(this._sampleIntel(legacy ? "" : intelOut, vramRead), cliDevices.length + amdDevices.length);
       const otherDevices = [...amdDevices, ...intelDevices];
       // The NVIDIA section is only printed when nvidia-smi is installed. Installed but no devices,
       // next to an Intel card, means a broken NVIDIA side, not an Intel-only host.
@@ -2234,10 +2242,12 @@ export class SystemCollector {
       const totalMatch = resolvedMeminfo.match(/MemTotal:\s+(\d+)\s+kB/);
       const availMatch = resolvedMeminfo.match(/MemAvailable:\s+(\d+)\s+kB/);
       const memTotalMB = totalMatch ? Math.round(parseInt(totalMatch[1]) / 1024) : 0;
-      let availableMB = availMatch ? Math.round(parseInt(availMatch[1]) / 1024) : 0;
+      const memAvailableMB = availMatch ? Math.round(parseInt(availMatch[1]) / 1024) : 0;
+      let availableMB = memAvailableMB;
 
-      const usedMB = Math.round(combinedVram.used || 0);
+      let usedMB = Math.round(combinedVram.used || 0);
       let totalMB = Math.round(combinedVram.total || 0);
+      let sharedUsedMB = null;
       // GB10 shares its HBM pool with the OS. Resolve NVIDIA's N/A card memory
       // from that pool only; never fold AMD memory or host RAM into an unknown
       // discrete GPU capacity.
@@ -2256,11 +2266,36 @@ export class SystemCollector {
         // stays unknown instead of being replaced with system RAM or a spec.
         // Windows adapter counters include shared-memory use; when their driver
         // omits an adapter capacity, the OS-visible pool is the usable ceiling.
-        if (this.isWindows && cliDevices.some((device) => device.vendor !== "nvidia") && totalMB <= 0 && memTotalMB > 0) {
+        const hasWinNonNvidia = this.isWindows && cliDevices.some((device) => device.vendor !== "nvidia");
+        if (hasWinNonNvidia && totalMB <= 0 && memTotalMB > 0) {
           totalMB = memTotalMB;
           resolvedCliVram = { ...cliVram, total: totalMB, available: Math.max(0, totalMB - usedMB) };
+          availableMB = Math.max(0, totalMB - usedMB);
+        } else if (hasWinNonNvidia && totalMB > 0) {
+          // AMD iGPU / Strix Halo on Windows: `total` is the BIOS carveout while
+          // GPUAdapterMemory also tracks GTT/shared pages spilled into system RAM.
+          // Keep carveout saturation 0–100% and surface GTT spill + real headroom (#480).
+          const hasSplit = perDeviceVram.some((d) => d.dedicated != null && d.shared != null);
+          const dedicatedSum = hasSplit ? Math.round(perDeviceVram.reduce((s, d) => s + (d.dedicated ?? 0), 0)) : null;
+          const sharedSum = hasSplit ? Math.round(perDeviceVram.reduce((s, d) => s + (d.shared ?? 0), 0)) : null;
+          if ((hasSplit && sharedSum > 0) || usedMB > totalMB) {
+            const carveoutUsed = hasSplit ? Math.min(dedicatedSum, totalMB) : totalMB;
+            sharedUsedMB = hasSplit ? sharedSum : Math.max(0, usedMB - totalMB);
+            usedMB = carveoutUsed;
+            availableMB = Math.max(0, totalMB - carveoutUsed) + (availMatch ? memAvailableMB : 0);
+            resolvedCliVram = { used: usedMB, total: totalMB, available: availableMB };
+            perDeviceVram.forEach((d) => {
+              if (d.total > 0 && ((d.dedicated != null && d.shared > 0) || (d.used != null && d.used > d.total))) {
+                const cUsed = d.dedicated != null ? Math.min(d.dedicated, d.total) : d.total;
+                d.used = cUsed;
+              }
+            });
+          } else {
+            availableMB = Math.max(0, totalMB - usedMB);
+          }
+        } else {
+          availableMB = totalMB > 0 ? Math.max(0, totalMB - usedMB) : 0;
         }
-        availableMB = totalMB > 0 ? Math.max(0, totalMB - usedMB) : 0;
       } else {
         // GB10 shared HBM pool: prefer the OS-visible pool (MemTotal) as the total,
         // fall back to nvidia-smi, then the hardware spec (HBM) only if nothing known.
@@ -2286,7 +2321,13 @@ export class SystemCollector {
       // Top 5 GPU processes by VRAM usage (a PID spanning several GPUs is summed)
       const cachedApps = this._cachedApps();
       const processes = this._topProcesses(cachedApps);
-      const vram = { used: usedMB, total: totalMB, percentage, available: availableMB };
+      const vram = {
+        used: usedMB,
+        total: totalMB,
+        percentage,
+        available: availableMB,
+        ...(sharedUsedMB != null && sharedUsedMB > 0 ? { sharedUsed: sharedUsedMB } : {}),
+      };
 
       return markNvidiaSideFailed({
         temperature: gpu.temperature,
@@ -2363,11 +2404,12 @@ export class SystemCollector {
         this.lastCpuUsagePct = usage;
       }
 
-      // ARM/Neoverse power estimation
+      // ARM/Neoverse power estimation. A NAS CPU (a 10 W Celeron, a 15 W Ryzen) is nowhere near
+      // the generic 185 W model, so its power stays unmeasured (0 / 0) instead of invented.
       const isArm = /CPU architecture:\s*[89]|aarch64|ARMv[89]|armv[89]/i.test(cpuinfoOut);
-      const tdp = isArm ? 65 : 185;
+      const tdp = this.spark?.kind === "nas" ? 0 : isArm ? 65 : 185;
       const idleWatts = tdp * 0.08;
-      const draw = idleWatts + (tdp - idleWatts) * Math.min(usage / 100, 1);
+      const draw = tdp > 0 ? idleWatts + (tdp - idleWatts) * Math.min(usage / 100, 1) : 0;
 
       const tempReading = this._pickCpuTemperature(this._parseSensorCandidates(tempOut));
       return {
@@ -2452,7 +2494,10 @@ export class SystemCollector {
       const cmd =
         "df -l -B1 -T -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x proc -x sysfs -x devpts -x cgroup -x cgroup2 2>/dev/null; " +
         `echo ${REMOTE_IO_MARKER}; ` +
-        'for d in $(find /sys/block -mindepth 1 -maxdepth 1 2>/dev/null | sort); do echo "${d##*/} $(cat "$d/stat" 2>/dev/null)"; done 2>/dev/null';
+        'for d in $(find /sys/block -mindepth 1 -maxdepth 1 2>/dev/null | sort); do echo "${d##*/} $(cat "$d/stat" 2>/dev/null)"; ' +
+        // Device-mapper volumes (LVM, DSM cachedev_N) mount as /dev/mapper/<name> but count I/O under dm-N.
+        // `if` (not `&&`) so a non-dm last device does not turn the exit status into a failure.
+        'if [ -r "$d/dm/name" ]; then echo "@dm ${d##*/} $(cat "$d/dm/name" 2>/dev/null)"; fi; done 2>/dev/null';
       const output = await execute(this.spark, cmd);
       return this._parseRemoteStorage(output);
     } catch (err) {
@@ -2465,8 +2510,13 @@ export class SystemCollector {
   _parseRemoteStorage(output, now = Date.now()) {
     const [dfText, ioText = ""] = String(output).split(REMOTE_IO_MARKER);
     const counters = new Map();
+    const dmNames = new Map(); // mapper name -> dm-N
     for (const line of ioText.split("\n")) {
       const f = line.trim().split(/\s+/);
+      if (f[0] === "@dm" && f.length === 3) {
+        dmNames.set(f[2], f[1]);
+        continue;
+      }
       // name, then the kernel's stat fields: sectors read is the 3rd, sectors written the 7th.
       if (f.length >= 8 && /^\d+$/.test(f[3]) && /^\d+$/.test(f[7])) {
         counters.set(f[0], { read: parseInt(f[3], 10), written: parseInt(f[7], 10) });
@@ -2475,6 +2525,12 @@ export class SystemCollector {
     const lines = dfText.trim().split("\n").slice(1); // Skip header
     const disks = [];
     const disabledDevices = this.spark.disabledDevices || [];
+    // A NAS bind-mounts its volumes into app containers (DSM: one mount per
+    // share under /volume1/@appdata/ContainerManager) and loop-mounts small
+    // service images under /tmp. Those repeat a volume already listed, so a NAS
+    // keeps one entry per filesystem: the shortest mount path wins.
+    const nas = this.spark.kind === "nas";
+    const seenFs = new Map();
     const PSEUDO = new Set([
       "tmpfs",
       "devtmpfs",
@@ -2496,10 +2552,17 @@ export class SystemCollector {
       if (mount === "/boot/efi" || mount.includes("/snap")) continue;
       if (PSEUDO.has((type || "").toLowerCase())) continue;
 
+      if (nas && (/^\/dev\/loop\d/.test(fsys) || mount.startsWith("/tmp/"))) continue;
+      if (nas && seenFs.has(fsys)) {
+        const prev = seenFs.get(fsys);
+        if (mount.length >= prev.label.length) continue;
+        disks.splice(disks.indexOf(prev), 1);
+      }
+
       const device = fsys.split("/").pop() || fsys;
       const isDisabled = disabledDevices.includes(device) || disabledDevices.includes(mount);
 
-      const parent = this._blockParentDevice(device);
+      const parent = dmNames.get(device) ?? this._blockParentDevice(device);
       const c = counters.get(parent);
       let io = { readSpeed: 0, writeSpeed: 0 };
       if (c) io = this._diskRate(parent, c.read, c.written, now);
@@ -2515,6 +2578,7 @@ export class SystemCollector {
         writeSpeed: io.writeSpeed,
         disabled: isDisabled,
       });
+      if (nas) seenFs.set(fsys, disks[disks.length - 1]);
     }
 
     return disks;
@@ -2915,7 +2979,7 @@ export class SystemCollector {
       const cmd = [
         "grep -E 'MemTotal|MemAvailable' /proc/meminfo 2>/dev/null",
         "echo '---'",
-        "nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv,noheader,nounits 2>/dev/null",
+        "nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv,noheader,nounits 2>/dev/null || true",
       ].join("; ");
 
       const output = await this._sshExec(this.spark, cmd);
@@ -2977,12 +3041,18 @@ export class SystemCollector {
   _windowsRun(key, script) {
     const now = Date.now();
     this._windowsCache ??= new Map();
+    // PowerShell starts slowly and Get-CimInstance is not cheap on older Windows
+    // hosts: the combined system+disk+adapter script can take over 6 s on a
+    // 10th-gen i7. A unit reached over a relay, where the first connection also
+    // pays the tunnel cost, can lose the previous 15 s budget and read as offline. The
+    // budget is explicitly generous; replies are cached and shared per poll.
+    this._windowsTimeoutMs ??= 20000;
     const hit = this._windowsCache.get(key);
     // An unfinished call is always reused (PowerShell starts slowly; never stack them),
     // a finished one for ~1.2 s so every domain of one poll shares it.
     if (hit && (!hit.settled || now - hit.at < 1200)) return hit.promise;
     const entry = { at: now, settled: false, promise: null };
-    entry.promise = sshExec(this.spark, script, { timeoutMs: 15000 });
+    entry.promise = sshExec(this.spark, script, { timeoutMs: this._windowsTimeoutMs });
     entry.promise.then(
       () => {
         entry.settled = true;
@@ -3446,7 +3516,8 @@ export class SystemCollector {
         coresParsed = (cpuinfo.match(/processor\s*:/g) || []).length;
       } else {
         const out = await this._sshExec(this.spark, [
-          "nvidia-smi --query-gpu=name,driver_version --format=csv,noheader,nounits 2>/dev/null",
+          // A NAS has no GPU: do not run nvidia-smi on it.
+          this.spark.kind === "nas" ? "true" : "nvidia-smi --query-gpu=name,driver_version --format=csv,noheader,nounits 2>/dev/null",
           "echo '---'",
           "grep -E '^model name' /proc/cpuinfo | head -1",
           "echo '---'",

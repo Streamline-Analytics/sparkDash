@@ -179,6 +179,11 @@ export async function readServerGenerationTokens(baseUrl, opts = {}) {
         /^splash_decode_output_tokens_total(?:\{[^}]*\})?\s+([\d.eE+-]+)\s*$/gm
       );
       if (splash != null) return splash;
+      // infernix — committed output tokens, counted from server start.
+      const infernix = fromSeries(
+        /^infernix_generation_tokens_total(?:\{[^}]*\})?\s+([\d.eE+-]+)\s*$/gm
+      );
+      if (infernix != null) return infernix;
     }
   } catch {
     /* try next */
@@ -193,6 +198,21 @@ export async function readServerGenerationTokens(baseUrl, opts = {}) {
     });
     if (res.ok) {
       const m = /^ignis_decoded_tokens_total(?:\{[^}]*\})?\s+([\d.eE+-]+)\s*$/m.exec(await res.text());
+      const v = m ? parseFloat(m[1]) : NaN;
+      if (Number.isFinite(v)) return v;
+    }
+  } catch {
+    /* try next */
+  }
+
+  // DGPP (HawkBearPig/dgpp) serves its Prometheus text at /metrics/prometheus.
+  try {
+    const res = await fetch(`${baseUrl}/metrics/prometheus`, {
+      signal: AbortSignal.timeout(5_000),
+      headers,
+    });
+    if (res.ok) {
+      const m = /^dgpp_generation_tokens_total(?:\{[^}]*\})?\s+([\d.eE+-]+)\s*$/m.exec(await res.text());
       const v = m ? parseFloat(m[1]) : NaN;
       if (Number.isFinite(v)) return v;
     }

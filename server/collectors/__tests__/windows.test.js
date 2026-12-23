@@ -263,6 +263,30 @@ test("Windows AMD adapter uses OS memory as a shared-memory ceiling when driver 
   assert.equal(gpu.metricAvailability.powerDraw, false);
 });
 
+test("Windows AMD iGPU separates carveout saturation from GTT spill instead of reporting 160% / 0 MB free (#480)", async () => {
+  const collector = windowsCollector();
+  const spillOut = [
+    "0,45,,0,0,0,,,,,0,AMD Radeon(TM) 8060S Graphics",
+    "---",
+    "106156,65536,64000,42156",
+    "---",
+    "",
+    "---",
+    "AMD Radeon(TM) 8060S Graphics,32.0.1",
+    "---",
+    "MemTotal: 65300000 kB",
+    "MemAvailable: 20480000 kB",
+    "---",
+  ].join("\r\n");
+  collector._windowsRun = async () => spillOut;
+  const gpu = await collector.collectGpu();
+  assert.equal(gpu.vram.total, 65536);
+  assert.equal(gpu.vram.used, 64000);
+  assert.equal(gpu.vram.percentage, 98);
+  assert.equal(gpu.vram.sharedUsed, 42156);
+  assert.equal(gpu.vram.available, (65536 - 64000) + 20000);
+});
+
 test("WINDOWS_GPU_SCRIPT carries the AMD fallback and clamps engine utilization", () => {
   assert.match(WINDOWS_GPU_SCRIPT, /GPUPerformanceCounters_GPUEngine/);
   assert.match(WINDOWS_GPU_SCRIPT, /GPUAdapterMemory/);
@@ -299,6 +323,21 @@ test("Windows drives report read/write speed from cumulative counters and the co
   // The same cached output read again does not turn into a 0 speed for C:.
   const again = await c.collectStorage();
   assert.equal(again.find((d) => d.device === "C:").readSpeed, 2 * 1048576);
+});
+
+test("the default interface breaks a RouteMetric tie with InterfaceMetric", () => {
+  // A cable and Wi-Fi both connected commonly report RouteMetric 0 for their
+  // default routes, and Sort-Object is not stable, so the untiebroken query
+  // picked whichever line the cmdlet emitted first - often the Wi-Fi adapter
+  // even when the cable carries the traffic. That is what made a 1 GbE host
+  // report its 866 Mb/s Wi-Fi link and raise a false "slower than 1 Gb/s".
+  assert.match(WINDOWS_SYSTEM_SCRIPT, /Get-NetIPInterface -AddressFamily IPv4/);
+  // The default-route query must sort on the InterfaceMetric tie-break, not
+  // on RouteMetric alone.
+  const routeLine = WINDOWS_SYSTEM_SCRIPT.split("\n").find((l) => l.includes("Get-NetRoute -DestinationPrefix"));
+  assert.ok(routeLine, "the system script must read the default route");
+  assert.match(routeLine, /Sort-Object RouteMetric,/);
+  assert.match(routeLine, /\$ifm\[\$_\.InterfaceAlias\]/);
 });
 
 test("the Windows system script reads per-drive disk counters and still fits the command-line limit", () => {

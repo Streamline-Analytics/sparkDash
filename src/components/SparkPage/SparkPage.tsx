@@ -5,11 +5,18 @@ import { isLlmMonitoringEnabled } from "../../api/sparkRole";
 import { updateSpark, refreshSparkMetric, addLlmPort, removeLlmPort } from "../../api/client";
 import { SparkHeader } from "./SparkHeader";
 import { HealthList } from "../ui/HealthFindings";
+import { Tag } from "../ui/Tag";
+import { ChevronDownIcon } from "../ui/icons";
+import { backendLabel } from "../../shared/llmBackends.js";
+import { partitionLlmPorts, type LlmPortEntry } from "./llmPortOrder";
 import { SparkActions } from "./SparkActions";
 import { GpuPanel } from "./GpuPanel";
 import { CpuPanel } from "./CpuPanel";
 import { RamPanel } from "./RamPanel";
 import { StoragePanel } from "./StoragePanel";
+import { NasDrivesPanel } from "./NasDrivesPanel";
+import { NasStoragePanel } from "./NasStoragePanel";
+import { NasUpsPanel } from "./NasUpsPanel";
 import { NetworkPanel } from "./NetworkPanel";
 import { TailscalePanel } from "./TailscalePanel";
 import { AtticPanel } from "./AtticPanel";
@@ -75,6 +82,7 @@ export function SparkPage({
   );
   const [showAddPort, setShowAddPort] = useState(false);
   const [newPortDraft, setNewPortDraft] = useState("");
+  const [showIdlePorts, setShowIdlePorts] = useState(false);
 
   // Sync when spark data changes (WS push)
   useEffect(() => {
@@ -92,6 +100,10 @@ export function SparkPage({
   useEffect(() => {
     setStoragePollDisabled(spark.storagePollDisabled ?? false);
   }, [spark.storagePollDisabled]);
+
+  useEffect(() => {
+    setShowIdlePorts(false);
+  }, [spark.id]);
 
   const handleStoragePollModeChange = useCallback(
     async (disabled: boolean) => {
@@ -154,37 +166,76 @@ export function SparkPage({
   // Agent Macs use verified runtime profiles; other units retain script launchers.
   const modelsPanel = <LlmModelsPanel spark={spark} />;
   const profileModels = spark.kind === "mac" && spark.macTransport === "agent";
-  const primaryPort = llmPorts[0];
-  const extraPorts = llmPorts.slice(1);
+  const { visible: visibleLlmPorts, collapsed: collapsedLlmPorts } = partitionLlmPorts(
+    llmPorts,
+    metrics.llm
+  );
   const unified = metrics.unifiedMemory;
   // A Mac host shares one pool like a Spark (memoryModelFor), so it gets the unified panel too.
-  const showUnified = memoryModelFor(spark.kind, spark.platform) === "unified" && unified != null && unified.total > 0;
+  const showUnified = memoryModelFor(spark.kind, spark.platform, unified) === "unified" && unified != null && unified.total > 0;
 
-  const renderLlmPanel = (port: number, portIndex: number, className?: string) => {
-    // Match by the snapshot's own port so a panel never shows another port's
-    // backend (stale-array window after adding/switching ports); fall back to
-    // position for servers that don't yet report `port`.
-    const llmMetrics =
-      metrics.llm?.find((l) => l?.port != null && l.port === port) ??
-      (metrics.llm?.[portIndex]?.port == null ? (metrics.llm?.[portIndex] ?? null) : null);
-    const canRemove = portIndex > 0;
+  const renderLlmPanel = (entry: LlmPortEntry, className?: string) => {
+    const canRemove = llmPorts.length > 1;
     return (
       <LlmPanel
-        key={port}
-        llm={llmMetrics}
+        key={entry.port}
+        llm={entry.llm}
         sparkId={spark.id}
         sparkName={spark.name}
-        llmPort={port}
+        llmPort={entry.port}
         llmPorts={llmPorts}
-        hasApiKey={Boolean(spark.llmApiKeyPorts?.includes(port))}
+        hasApiKey={Boolean(spark.llmApiKeyPorts?.includes(entry.port))}
         shareImage={benchShareImage}
         onRemovePort={canRemove ? handleRemovePort : undefined}
         className={className}
-        conversations={spark.conversations?.[String(port)] ?? []}
+        conversations={spark.conversations?.[String(entry.port)] ?? []}
         onAddHarness={onAddHarness}
       />
     );
   };
+
+  const idlePortStatusTitle = (entry: LlmPortEntry): string => {
+    if (entry.llm?.available) return t("page.idlePortNoModel", { port: entry.port });
+    if (entry.llm?.posture?.auth === "protected") {
+      return t("page.idlePortProtected", { port: entry.port });
+    }
+    return t("page.idlePortOffline", { port: entry.port });
+  };
+
+  const idlePortsBar =
+    llmOn && collapsedLlmPorts.length > 0 ? (
+      <div className="panel sp-idle-ports">
+        <div className="sp-idle-ports__summary">
+          <span className="sp-idle-ports__label">
+            {t("page.idlePorts", { count: collapsedLlmPorts.length })}
+          </span>
+          <div className="sp-chips">
+            {collapsedLlmPorts.map((entry) => {
+              const backend = backendLabel(entry.llm?.backend ?? null);
+              return (
+                <Tag key={entry.port} title={idlePortStatusTitle(entry)}>
+                  <span className="sdot sdot--off" aria-hidden />
+                  <span>{backend ? `${backend} :${entry.port}` : `:${entry.port}`}</span>
+                </Tag>
+              );
+            })}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowIdlePorts((v) => !v)}
+          aria-expanded={showIdlePorts}
+          className="btn btn--sm btn--ghost sp-idle-ports__toggle"
+        >
+          <span>
+            {showIdlePorts ? t("page.collapseIdlePorts") : t("page.expandIdlePorts")}
+          </span>
+          <ChevronDownIcon
+            className={`sp-idle-ports__chev ${showIdlePorts ? "" : "is-collapsed"}`}
+          />
+        </button>
+      </div>
+    ) : null;
 
   const addPort = llmOn ? (
     showAddPort ? (
@@ -250,6 +301,14 @@ export function SparkPage({
           >
             TensorFold :8888
           </button>
+          <button
+            type="button"
+            title={t("page.infernix")}
+            onClick={() => void handleAddPort(8080)}
+            className="btn btn--sm"
+          >
+            Infernix :8080
+          </button>
         </div>
       </div>
     ) : (
@@ -281,16 +340,19 @@ export function SparkPage({
         <div className="sp-cols">
           <div className="sp-col">
             <Item order={1}>
-              <GpuPanel
-                gpu={metrics.gpu}
-                vramContext={showVramBreakdown ? vramContextFor(spark, fleet) : null}
-                sparkId={spark.id}
-                temperatureUnit={temperatureUnit}
-                mac={spark.kind === "mac"}
-                unavailable={metrics.unavailable}
-                chip={spark.hardware.gpuChip}
-                hideMemory={showUnified}
-              />
+              {/* A NAS has no GPU: no panel, no placeholder — RAM/CPU below carry the page. */}
+              {spark.kind !== "nas" && (
+                <GpuPanel
+                  gpu={metrics.gpu}
+                  vramContext={showVramBreakdown ? vramContextFor(spark, fleet) : null}
+                  sparkId={spark.id}
+                  temperatureUnit={temperatureUnit}
+                  mac={spark.kind === "mac"}
+                  unavailable={metrics.unavailable}
+                  chip={spark.hardware.gpuChip}
+                  hideMemory={showUnified}
+                />
+              )}
             </Item>
             {profileModels && <Item order={5}>{modelsPanel}</Item>}
             {/* Mac agent transport only: what is actually serving, from the
@@ -316,36 +378,77 @@ export function SparkPage({
                   mac={spark.kind === "mac"}
                   unavailable={metrics.unavailable}
                 />
-                {/* Dedicated hosts have system RAM instead of a unified pool: CPU and RAM side by side.
+                {/* Dedicated hosts and NAS units have system RAM instead of a unified pool: CPU and RAM side by side.
                     A Mac's RAM is its unified pool, already shown above (RAM only when the pool is unknown). */}
-                {(spark.kind === "host" || spark.kind === "mac") && !showUnified && <RamPanel ram={metrics.ram} sparkId={spark.id} />}
-                {/* Models is the third column of the row (Windows PCs have no launchers). */}
-                {!profileModels && spark.platform !== "windows" && modelsPanel}
+                {(spark.kind === "host" || spark.kind === "mac" || spark.kind === "nas") && !showUnified && <RamPanel ram={metrics.ram} sparkId={spark.id} />}
+                {/* Models is the third column of the row (Windows PCs and NAS units have no launchers). */}
+                {!profileModels && spark.platform !== "windows" && spark.kind !== "nas" && modelsPanel}
               </div>
             </Item>
+            {spark.kind === "nas" &&
+              metrics.nas &&
+              (metrics.nas.arrays.length > 0 || metrics.nas.volumes.length > 0) && (
+                <Item order={3}>
+                  <NasStoragePanel
+                    arrays={metrics.nas.arrays}
+                    volumes={metrics.nas.volumes}
+                    drives={metrics.nas.drives}
+                  />
+                </Item>
+              )}
+            {spark.kind === "nas" && metrics.nas && metrics.nas.drives.length > 0 && (
+              <Item order={4}>
+                <NasDrivesPanel
+                  drives={metrics.nas.drives}
+                  temperatureUnit={temperatureUnit}
+                  nasOptions={spark.nasOptions}
+                />
+              </Item>
+            )}
             {/* History closes the hardware column: the right column (LLM, storage, network) is
                 usually the taller one, so this fills the space under the GPU / memory / CPU row
                 instead of starting below both columns. Stacked (below xl) it stays last. */}
             {metricsHistory && (
               <Item order={40}>
-                <HistoryPanel key={spark.id} sparkId={spark.id} kind={spark.kind} platform={spark.platform} temperatureUnit={temperatureUnit} />
+                <HistoryPanel
+                  key={spark.id}
+                  sparkId={spark.id}
+                  kind={spark.kind}
+                  platform={spark.platform}
+                  temperatureUnit={temperatureUnit}
+                  liveLlm={spark.online && llmOn ? metrics.llm : undefined}
+                />
               </Item>
             )}
           </div>
           <div className="sp-col">
-            {view === "all" && showSvc && llmOn && primaryPort != null && (
-              <Item order={3}>{renderLlmPanel(primaryPort, 0)}</Item>
-            )}
-            {view === "all" && showSvc && comfyPanel && <Item order={4}>{comfyPanel}</Item>}
             {view === "all" &&
               showSvc &&
               llmOn &&
-              extraPorts.map((port, j) => (
-                <Item key={port} order={10 + j}>
-                  {renderLlmPanel(port, j + 1)}
+              visibleLlmPorts.map((entry) => (
+                <Item key={entry.port} order={3}>
+                  {renderLlmPanel(entry)}
+                </Item>
+              ))}
+            {view === "all" && showSvc && comfyPanel && <Item order={4}>{comfyPanel}</Item>}
+            {view === "all" && showSvc && idlePortsBar && (
+              <Item order={10}>{idlePortsBar}</Item>
+            )}
+            {view === "all" &&
+              showSvc &&
+              llmOn &&
+              showIdlePorts &&
+              collapsedLlmPorts.map((entry, j) => (
+                <Item key={entry.port} order={11 + j}>
+                  {renderLlmPanel(entry)}
                 </Item>
               ))}
             {view === "all" && showSvc && addPort && <Item order={30}>{addPort}</Item>}
+            {spark.kind === "nas" && metrics.nas?.ups && (
+              <Item order={6}>
+                <NasUpsPanel ups={metrics.nas.ups} />
+              </Item>
+            )}
             <Item order={7}>
               <StoragePanel
                 storage={metrics.storage}

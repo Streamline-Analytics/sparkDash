@@ -4,7 +4,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { UnitHistory } from "../UnitHistory.js";
-import { BUCKET_TIERS, HISTORY_RANGES, coarsen, llmKey, mergeStat } from "../historyTiers.js";
+import {
+  BUCKET_TIERS,
+  HISTORY_RANGES,
+  LLM_BUCKET_TIERS,
+  LLM_HISTORY_RANGES,
+  LLM_SERIES,
+  coarsen,
+  llmKey,
+  mergeStat,
+} from "../historyTiers.js";
 import { extractSample, memoryReading, networkRates } from "../historySample.js";
 import { atomicWriteAsync } from "../../util/atomicWrite.js";
 
@@ -220,7 +229,7 @@ test("network uses the primary interface, else the sum of shown interfaces", () 
 
 // ─── Bucket math ──────────────────────────────────────────
 
-test("1-minute buckets keep avg, max, min (headroom only) and count", () => {
+test("1-minute buckets keep avg, max, min, median and count", () => {
   const s = store();
   rec(s, T0 + 1_000, { gpuUtil: 10, memFreeMB: 9_000 });
   rec(s, T0 + 21_000, { gpuUtil: 40, memFreeMB: 3_000 });
@@ -230,11 +239,28 @@ test("1-minute buckets keep avg, max, min (headroom only) and count", () => {
   assert.equal(res.stepMs, MINUTE);
   assert.deepEqual(res.points[0], {
     t: T0,
-    gpuUtil: { avg: 40, max: 70 },
-    memFreeMB: { avg: 6_000, max: 9_000, min: 3_000 },
+    gpuUtil: { avg: 40, max: 70, min: 10, p50: 40 },
+    memFreeMB: { avg: 6_000, max: 9_000, min: 3_000, p50: 6_000 },
   });
-  // The still-open minute is included.
-  assert.deepEqual(res.points[1], { t: T0 + MINUTE, gpuUtil: { avg: 100, max: 100 } });
+  // The still-open minute is included, with its median folded from the live samples.
+  assert.deepEqual(res.points[1], { t: T0 + MINUTE, gpuUtil: { avg: 100, max: 100, min: 100, p50: 100 } });
+});
+
+test("a rate series takes its median and minimum over the active samples only", () => {
+  const s = store();
+  // One active poll at 90 tok/s inside a bucket that is idle the rest of the minute:
+  // the median and the low must stay at the serving rate, not be dragged to zero by idle polls.
+  rec(s, T0 + 1_000, { [llmKey(8888, "genTps")]: 90 });
+  for (let i = 2; i <= 5; i++) rec(s, T0 + i * 10_000, { [llmKey(8888, "genTps")]: 0 });
+  const [point] = s.query("a", "1h", T0).llm[0].points;
+  assert.deepEqual(point.genTps, { avg: 18, max: 90, min: 90, p50: 90, activeSum: 90, activeCount: 1 });
+  // An all-idle bucket has no active median or minimum; the chart falls back to the average (0).
+  const s2 = store();
+  rec(s2, T0 + 1_000, { [llmKey(8888, "genTps")]: 0 });
+  const [idle] = s2.query("a", "1h", T0).llm[0].points;
+  assert.deepEqual(idle.genTps, { avg: 0, max: 0, activeSum: 0, activeCount: 0 });
+  assert.equal(idle.genTps.p50, undefined);
+  assert.equal(idle.genTps.min, undefined);
 });
 
 test("rollup merges are weighted by sample count", () => {
@@ -251,13 +277,33 @@ test("rollup merges are weighted by sample count", () => {
   assert.deepEqual(mergeStat(undefined, { sum: 1, max: 1, min: 1, n: 1 }), { sum: 1, max: 1, min: 1, n: 1 });
 });
 
+test("coarsening merges bucket medians weighted by what each ran over", () => {
+  const merged = coarsen(
+    [
+      { t: 0, stats: new Map([["gpuUtil", { sum: 30, max: 20, min: 10, n: 2, p50: 15, p50w: 2 }]]) },
+      { t: MINUTE, stats: new Map([["gpuUtil", { sum: 60, max: 60, min: 60, n: 1, p50: 60, p50w: 1 }]]) },
+      // A bucket without a median (legacy data) leaves the merged one alone.
+      { t: 2 * MINUTE, stats: new Map([["gpuUtil", { sum: 5, max: 5, min: 5, n: 1 }]]) },
+    ],
+    3 * MINUTE
+  );
+  assert.deepEqual(merged[0].stats.get("gpuUtil"), {
+    sum: 95,
+    max: 60,
+    min: 5,
+    n: 4,
+    p50: (15 * 2 + 60 * 1) / 3,
+    p50w: 3,
+  });
+});
+
 test("15-minute buckets are fed from the same samples", () => {
   const s = store();
   for (let i = 0; i < 30; i++) rec(s, T0 + i * MINUTE, { cpuUtil: i });
   const res = s.query("a", "7d", T0 + 30 * MINUTE);
   // 7d answers from the 15-minute tier in 30-minute steps: one point holding all 30 samples.
   assert.equal(res.stepMs, 30 * MINUTE);
-  assert.deepEqual(res.points, [{ t: T0, cpuUtil: { avg: 14.5, max: 29 } }]);
+  assert.deepEqual(res.points, [{ t: T0, cpuUtil: { avg: 14.5, max: 29, min: 0, p50: 14.5 } }]);
 });
 
 test("each range picks the finest tier that covers it, in bounded points", () => {
@@ -269,6 +315,16 @@ test("each range picks the finest tier that covers it, in bounded points", () =>
     const tier = BUCKET_TIERS[spec.tier];
     assert.ok(tier.retentionMs >= spec.spanMs, "tier must cover the range");
     assert.ok(spec.spanMs / spec.stepMs <= 500, "bounded points per response");
+    assert.equal(spec.stepMs % tier.stepMs, 0);
+  }
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(LLM_HISTORY_RANGES).map(([k, v]) => [k, LLM_BUCKET_TIERS[v.tier].name])),
+    { "1h": "5m", "6h": "5m", "24h": "5m", "7d": "1h", "30d": "1h" }
+  );
+  for (const spec of Object.values(LLM_HISTORY_RANGES)) {
+    const tier = LLM_BUCKET_TIERS[spec.tier];
+    assert.ok(tier.retentionMs >= spec.spanMs, "LLM tier must cover the range");
+    assert.ok(spec.spanMs / spec.stepMs <= 500, "bounded LLM points per response");
     assert.equal(spec.stepMs % tier.stepMs, 0);
   }
   const s = store();
@@ -300,8 +356,56 @@ test("LLM series are grouped per endpoint", () => {
   );
   const res = s.query("a", "1h", T0);
   assert.deepEqual(res.llm.map((e) => e.port), [8888, 30000]);
-  assert.deepEqual(res.llm[0].points, [{ t: T0, genTps: { avg: 40, max: 40 }, kvUsage: { avg: 0.25, max: 0.25 } }]);
-  assert.deepEqual(res.points, [{ t: T0, gpuUtil: { avg: 5, max: 5 } }]);
+  assert.deepEqual(res.llm[0].points, [{ t: T0, genTps: { avg: 40, max: 40, min: 40, p50: 40, activeSum: 40, activeCount: 1 }, kvUsage: { avg: 0.25, max: 0.25, min: 0.25, p50: 0.25 } }]);
+  assert.deepEqual(res.points, [{ t: T0, gpuUtil: { avg: 5, max: 5, min: 5, p50: 5 } }]);
+});
+
+test("LLM request-time series are derived at query time, never persisted", () => {
+  const s = store();
+  rec(
+    s,
+    T0,
+    {
+      gpuUtil: 5,
+      [llmKey(8888, "genTps")]: 50,
+      [llmKey(8888, "perStreamTps")]: 25,
+      [llmKey(8888, "requestsRunning")]: 2,
+      [llmKey(8888, "requestsWaiting")]: 1,
+      [llmKey(8888, "prefillSeconds")]: 3,
+      [llmKey(8888, "decodeSeconds")]: 4,
+      [llmKey(8888, "ttftTime")]: 10,
+      [llmKey(8888, "latencyTime")]: 16,
+    },
+    { llmPorts: [8888] }
+  );
+  const [point] = s.query("a", "1h", T0, { withCounts: true }).llm[0].points;
+  assert.deepEqual(point.queued, { avg: 1, max: 1, min: 1, n: 1 });
+  assert.deepEqual(point.idle, { avg: 0, max: 0, min: 0, n: 1 });
+  assert.deepEqual(point.decodeEfficiency, { avg: 1, max: 1, min: 1, n: 1 });
+  // TTFT includes queue wait + prefill: 10 − 3 = 7.
+  assert.deepEqual(point.queueWait, { avg: 7, max: 7, min: 7, n: 1 });
+  assert.equal(point.prefillShare.avg, 0.2143); // 3 / (3 + 4 + 7)
+  assert.deepEqual(point.overheadSeconds, { avg: 2, max: 2, min: 2, n: 1 });
+
+  const saved = JSON.parse(JSON.stringify(s.serializeTiers(T0)));
+  const keys = Object.keys(saved.units.a["5m"].series);
+  for (const derived of ["queued", "idle", "decodeEfficiency", "queueWait", "prefillShare", "overheadSeconds"]) {
+    assert.equal(keys.includes(llmKey(8888, derived)), false, `${derived} must not be persisted`);
+  }
+});
+
+test("LLM series keep their own 5-minute/1-hour tiers, separate from unit tiers", (t) => {
+  const tiersFile = path.join(tmpDir(t), "metrics-history.json");
+  const s = store({ tiersFile });
+  rec(s, T0, { gpuUtil: 5, [llmKey(8888, "genTps")]: 40 }, { llmPorts: [8888] });
+  s.flush();
+  const saved = JSON.parse(fs.readFileSync(tiersFile, "utf8"));
+  assert.deepEqual(Object.keys(saved.units.a["1m"].series), ["gpuUtil"]);
+  assert.deepEqual(Object.keys(saved.units.a["15m"].series), ["gpuUtil"]);
+  assert.deepEqual(Object.keys(saved.units.a["5m"].series), [llmKey(8888, "genTps")]);
+  assert.deepEqual(Object.keys(saved.units.a["1h"].series), [llmKey(8888, "genTps")]);
+  assert.equal(s.query("a", "1h", T0).llmStepMs, 5 * MINUTE);
+  assert.equal(s.query("a", "7d", T0).llmStepMs, HOUR);
 });
 
 test("an unknown unit answers with empty series", () => {
@@ -358,9 +462,9 @@ test("save() round-trips the tiers asynchronously, open buckets included, mode 0
   rec(b, T0 + 45_000, { gpuUtil: 50, memFreeMB: 6_000 }, { llmPorts: [8888] });
   const res = b.query("a", "6h", T0 + 45_000);
   assert.deepEqual(res.points, [
-    { t: T0, gpuUtil: { avg: 30, max: 50 }, memFreeMB: { avg: 6_000, max: 8_000, min: 4_000 } },
+    { t: T0, gpuUtil: { avg: 30, max: 50, min: 10, p50: 30 }, memFreeMB: { avg: 6_000, max: 8_000, min: 4_000, p50: 6_000 } },
   ]);
-  assert.deepEqual(res.llm, [{ port: 8888, points: [{ t: T0, genTps: { avg: 40, max: 50 } }] }]);
+  assert.deepEqual(res.llm, [{ port: 8888, points: [{ t: T0, genTps: { avg: 40, max: 50, min: 30, p50: 40, activeSum: 80, activeCount: 2 } }] }]);
 });
 
 test("unit ids like __proto__, constructor and toString round-trip through save and load", async (t) => {
@@ -379,7 +483,7 @@ test("unit ids like __proto__, constructor and toString round-trip through save 
 
   const b = store({ file, tiersFile, minGapMs: 1 });
   for (const [i, id] of ids.entries()) {
-    assert.deepEqual(b.query(id, "1h", T0).points, [{ t: T0, gpuUtil: { avg: 10 + i, max: 10 + i } }], id);
+    assert.deepEqual(b.query(id, "1h", T0).points, [{ t: T0, gpuUtil: { avg: 10 + i, max: 10 + i, min: 10 + i, p50: 10 + i } }], id);
     assert.deepEqual(b.get(id).u, [10 + i], id);
   }
   // And the sync (shutdown) path writes them too.
@@ -457,6 +561,56 @@ test("save() yields between units instead of serializing the fleet in one turn",
   assert.equal(yields, 3);
 });
 
+test("old LLM series in the unit tiers migrate into the 5m/1h tiers", (t) => {
+  const tiersFile = path.join(tmpDir(t), "metrics-history.json");
+  const s = store({ tiersFile });
+  rec(
+    s,
+    T0,
+    {
+      gpuUtil: 5,
+      [llmKey(8888, "genTps")]: 40,
+      [llmKey(8888, "requestsRunning")]: 2,
+      [llmKey(8888, "requestsWaiting")]: 1,
+      [llmKey(8888, "ttftTime")]: 10,
+      [llmKey(8888, "prefillSeconds")]: 3,
+      [llmKey(8888, "decodeSeconds")]: 4,
+      [llmKey(8888, "latencyTime")]: 16,
+    },
+    { llmPorts: [8888] }
+  );
+  s.flush();
+
+  // Simulate a file written before LLM endpoints had their own tiers: move the
+  // LLM columns back into 1m/15m and add an old derived column.
+  const saved = JSON.parse(fs.readFileSync(tiersFile, "utf8"));
+  const moveLlm = (from, to) => {
+    for (const [key, col] of Object.entries(saved.units.a[from].series)) {
+      if (key.startsWith("llm:")) saved.units.a[to].series[key] = col;
+    }
+    delete saved.units.a[from];
+  };
+  moveLlm("5m", "1m");
+  moveLlm("1h", "15m");
+  saved.units.a["1m"].series[llmKey(8888, "queueWait")] = { avg: [7], max: [7], n: [1] };
+  fs.writeFileSync(tiersFile, JSON.stringify(saved));
+
+  const reopened = store({ tiersFile, at: T0 + 60_000 });
+  const [point] = reopened.query("a", "1h", T0 + 60_000, { withCounts: true }).llm[0].points;
+  assert.equal(point.genTps.avg, 40);
+  assert.equal(point.requestsRunning.avg, 2);
+  // Derived from the migrated raw inputs, not from the old derived column.
+  assert.equal(point.queueWait.avg, 7);
+
+  reopened.flush();
+  const out = JSON.parse(fs.readFileSync(tiersFile, "utf8"));
+  assert.equal(Object.keys(out.units.a["1m"].series).some((k) => k.startsWith("llm:")), false);
+  assert.equal(Object.keys(out.units.a["15m"].series).some((k) => k.startsWith("llm:")), false);
+  assert.ok(Object.keys(out.units.a["5m"].series).includes(llmKey(8888, "genTps")));
+  assert.ok(Object.keys(out.units.a["1h"].series).includes(llmKey(8888, "genTps")));
+  assert.equal(Object.keys(out.units.a["1m"].series).includes(llmKey(8888, "queueWait")), false);
+});
+
 test("removed units and LLM ports are dropped on the next save", (t) => {
   const tiersFile = path.join(tmpDir(t), "metrics-history.json");
   const s = store({ tiersFile });
@@ -476,7 +630,8 @@ test("removed units and LLM ports are dropped on the next save", (t) => {
   assert.equal(s.flush(), true, "membership change alone is worth a write");
   const saved = JSON.parse(fs.readFileSync(tiersFile, "utf8"));
   assert.deepEqual(Object.keys(saved.units), ["a"]);
-  assert.deepEqual(Object.keys(saved.units.a["1m"].series).sort(), ["gpuUtil", llmKey(8888, "genTps")]);
+  assert.deepEqual(Object.keys(saved.units.a["1m"].series).sort(), ["gpuUtil"]);
+  assert.deepEqual(Object.keys(saved.units.a["5m"].series).sort(), [llmKey(8888, "genTps")]);
 });
 
 test("a store whose tiers never record never reads or writes the tiers file", (t) => {
@@ -538,8 +693,39 @@ test("the worst-case tiers stay within the documented size", () => {
     s.recordSample([unit], at);
   }
   const bytes = Buffer.byteLength(JSON.stringify(s.serializeTiers(T0 + 30 * DAY)));
-  // Documented in UnitHistory.js: ~1.3 MB per unit + ~0.3 MB per endpoint on disk.
-  assert.ok(bytes < 1.4 * 1024 * 1024, `worst case ${bytes} bytes`);
+  // Documented in UnitHistory.js: ~2.0 MB per unit + ~0.7 MB per endpoint on disk.
+  assert.ok(bytes < 2.1 * 1024 * 1024, `worst case ${bytes} bytes`);
+});
+
+test("the LLM tiers stay within the documented size", () => {
+  // Every 5-minute and 1-hour bucket filled with all persisted raw series.
+  const s = store();
+  const values = Object.fromEntries(
+    LLM_SERIES.map((name, i) => [llmKey(8888, name), i % 2 === 0 ? 42.5 : 1.2345])
+  );
+  const unit = { id: "a", llmPorts: [8888], values };
+  for (let at = T0; at < T0 + 30 * DAY; at += 5 * MINUTE) {
+    s.setNow(at);
+    s.recordSample([unit], at);
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(s.serializeTiers(T0 + 30 * DAY)));
+  // Documented in UnitHistory.js: ~0.7 MB per LLM endpoint.
+  assert.ok(bytes < 0.75 * 1024 * 1024, `LLM worst case ${bytes} bytes`);
+});
+
+test("withCounts adds the sample count for the insights endpoint", () => {
+  const s = store();
+  rec(s, T0 + 2_000, { gpuUtil: 10 });
+  rec(s, T0 + 4_000, { gpuUtil: 30 });
+  assert.deepEqual(s.query("a", "1h", T0 + 5_000, { withCounts: true }).points[0], {
+    t: T0,
+    gpuUtil: { avg: 20, max: 30, min: 10, p50: 20, n: 2 },
+  });
+  // The ordinary history response keeps its public shape (no sample count).
+  assert.deepEqual(s.query("a", "1h", T0 + 5_000).points[0], {
+    t: T0,
+    gpuUtil: { avg: 20, max: 30, min: 10, p50: 20 },
+  });
 });
 
 test("turning the setting off stops tier writes, buckets still pending included", async (t) => {
@@ -555,4 +741,70 @@ test("turning the setting off stops tier writes, buckets still pending included"
   enabled = true;
   assert.equal(s.flush(), true, "turned on again before a restart: the pending buckets are written");
   assert.deepEqual(JSON.parse(fs.readFileSync(tiersFile, "utf8")).units.a["1m"].t, [T0]);
+});
+
+test("active throughput counts positive polls across buckets and survives a restart", (t) => {
+  const tiersFile = path.join(tmpDir(t), "metrics-history.json");
+  const s = store({ tiersFile });
+  const decode = llmKey(8888, "genTps");
+  const prefill = llmKey(8888, "prefillTps");
+  for (let i = 0; i < 8; i++) {
+    const at = T0 + Math.floor(i / 4) * MINUTE + (i % 4) * 10_000;
+    rec(s, at, { [decode]: i < 2 ? 60 : 0, [prefill]: i < 2 ? 1000 : 0 }, { llmPorts: [8888] });
+  }
+  s.flush();
+  const now = T0 + 2 * MINUTE;
+  const reopened = store({ tiersFile, at: now });
+  for (const range of ["24h", "7d"]) {
+    const [point] = reopened.query("a", range, now).llm[0].points;
+    assert.deepEqual(point.genTps, { avg: 15, max: 60, min: 60, p50: 60, activeSum: 120, activeCount: 2 });
+    assert.deepEqual(point.prefillTps, { avg: 250, max: 1000, min: 1000, p50: 1000, activeSum: 2000, activeCount: 2 });
+  }
+  // The LLM tiers are 5-minute/1-hour buckets, so both minutes share one point.
+  assert.equal(reopened.query("a", "1h", now).llm[0].points.length, 1);
+
+  const legacy = JSON.parse(fs.readFileSync(tiersFile, "utf8"));
+  for (const tier of Object.values(legacy.units.a)) {
+    delete tier.series[decode].activeCount;
+  }
+  fs.writeFileSync(tiersFile, JSON.stringify(legacy));
+  const old = store({ tiersFile, at: now });
+  rec(old, T0 + MINUTE + 45_000, { [decode]: 30 }, { llmPorts: [8888] });
+  // The persisted median (over the two active samples) merges with the new sample weighted
+  // by what each median ran over; without activeCount the weight falls back to the count.
+  // The recorded min 60 is a genuine serving rate, so it survives the merge.
+  assert.deepEqual(old.query("a", "24h", now).llm[0].points[0].genTps, { avg: 16.67, max: 60, min: 30, p50: 56.67 });
+});
+
+test("an all-idle rate bucket serializes without a minimum", (t) => {
+  const tiersFile = path.join(tmpDir(t), "metrics-history.json");
+  const s = store({ tiersFile });
+  rec(s, T0 + 1_000, { [llmKey(8888, "genTps")]: 0 });
+  const saved = JSON.parse(JSON.stringify(s.serializeTiers(T0 + MINUTE)));
+  // No active sample: no minimum, in memory and at rest (never Infinity → null by accident).
+  assert.equal(saved.units.a["5m"].series[llmKey(8888, "genTps")].min[0], null);
+});
+
+test("a legacy rate bucket whose recorded min is an idle zero loads without a minimum", (t) => {
+  const tiersFile = path.join(tmpDir(t), "metrics-history.json");
+  // Written by an older build: min 0 over a bucket that served (activeCount 1 of 3 samples).
+  fs.writeFileSync(tiersFile, JSON.stringify({
+    version: 1,
+    savedAt: T0,
+    units: { a: { "5m": { t: [T0], series: {
+      [llmKey(8888, "genTps")]: { avg: [20], max: [50], min: [0], n: [3], activeCount: [1], p50: [40] },
+    } } } },
+  }));
+  const s = store({ tiersFile, at: T0 + MINUTE });
+  const [point] = s.query("a", "1h", T0).llm[0].points;
+  // The zero is idle pollution: the chart falls back to the median line instead of a fake floor.
+  assert.deepEqual(point.genTps, { avg: 20, max: 50, p50: 40, activeSum: 60, activeCount: 1 });
+  assert.equal(point.genTps.min, undefined);
+});
+
+test("unit history includes completed prefill when the live poll missed it", () => {
+  const snap = gb10Snapshot();
+  snap.metrics.llm = [{ available: true, generationTps: 0, completedDecodeTps: 400, prefillTps: 0, completedPrefillTps: 40000 }];
+  assert.equal(extractSample(snap)[llmKey(8888, "prefillTps")], 40000);
+  assert.equal(extractSample(snap)[llmKey(8888, "genTps")], 400);
 });
