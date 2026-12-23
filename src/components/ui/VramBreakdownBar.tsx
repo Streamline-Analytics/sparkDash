@@ -116,6 +116,7 @@ export function VramBreakdownBar({ label, breakdown: b, showLegend = false }: Vr
   const legendLabel = (key: VramSegmentKey) => {
     if (key === "engine") return t("memory.legend.engine");
     if (key === "system") return t("memory.legend.system");
+    if (key === "guard") return "Nemotron";
     if (key === "other") return t("memory.legend.other");
     return t("memory.legend.gpu");
   };
@@ -212,6 +213,7 @@ export function VramBreakdownBar({ label, breakdown: b, showLegend = false }: Vr
           </>
         )}
         {b.systemMB != null && <TipRow swatch="system" label={t("memory.systemCpu")} value={formatMb(b.systemMB)} />}
+        {b.guardMB > 0 && <TipRow swatch="guard" label="Nemotron Guard" detail="streamline-guard" value={formatMb(b.guardMB)} />}
         {b.engine ? (
           b.otherMB > 0 && <TipRow swatch="other" label={t("memory.otherGpu")} value={formatMb(b.otherMB)} />
         ) : (

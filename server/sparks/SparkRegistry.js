@@ -673,6 +673,10 @@ export class SparkRegistry {
       comfyMonitoring: Boolean(config.comfyMonitoring),
       /** ComfyUI HTTP port (default 8188). */
       comfyPort: this._normalizeComfyPort(config.comfyPort),
+      /** Opt-in streamline-guard (Nemotron) monitoring (default false; all roles). */
+      guardMonitoring: Boolean(config.guardMonitoring),
+      /** streamline-guard HTTP port (default 18960). */
+      guardPort: this._normalizeGuardPort(config.guardPort),
       /**
        * Opt-in tailnet presence via `tailscale status --json` (default false).
        */
@@ -705,6 +709,13 @@ export class SparkRegistry {
     const n = typeof value === "string" ? parseInt(value, 10) : Number(value);
     if (Number.isInteger(n) && n >= 1 && n <= 65535) return n;
     return 8188;
+  }
+
+  /** Normalize streamline-guard port to 1–65535 (default 18960). */
+  _normalizeGuardPort(value) {
+    const n = typeof value === "string" ? parseInt(value, 10) : Number(value);
+    if (Number.isInteger(n) && n >= 1 && n <= 65535) return n;
+    return 18960;
   }
 
   /** Normalize role; legacy workerNode=true → worker. */

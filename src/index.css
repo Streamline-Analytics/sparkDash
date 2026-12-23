@@ -378,6 +378,9 @@ input:disabled {
 .mem-seg-system {
   background-color: var(--color-mem-system);
 }
+.mem-seg-guard {
+  background-color: var(--color-success);
+}
 .mem-seg-other,
 .mem-seg-gpu {
   background-color: var(--color-mem-other);

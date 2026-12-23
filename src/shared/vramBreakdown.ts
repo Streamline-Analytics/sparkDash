@@ -128,7 +128,7 @@ export function servingEndpoint(
 
 // ─── Breakdown ───────────────────────────────────────────
 
-export type VramSegmentKey = "engine" | "system" | "other" | "gpu";
+export type VramSegmentKey = "engine" | "system" | "guard" | "other" | "gpu";
 
 export interface VramSegment {
   key: VramSegmentKey;
@@ -206,7 +206,9 @@ export interface VramBreakdown {
   engine: VramEngineInfo | null;
   /** CPU-side use of a unified pool; null on a discrete card. */
   systemMB: number | null;
-  /** GPU use outside the engine — or all GPU use when no engine is identified. */
+  /** GPU use by streamline-guard (Nemotron) sidecar process when present. */
+  guardMB: number;
+  /** GPU use outside the engine and guard — or all GPU use when no engine is identified. */
   otherMB: number;
   /** Only alongside an engine and an endpoint that speaks for it. */
   kv: VramKvInfo | null;
@@ -278,11 +280,24 @@ export function computeVramBreakdown(
   // Serving, but no process list to name the engine (a worker's shard, a container): the
   // GPU memory is still the model's, so colour it as such instead of as anonymous "GPU".
   const wholeGpuIsModel = ctx.serving && gpuUsedMB > 0 && !engine && !hasProcesses(processes);
-  const otherMB = Math.max(0, gpuUsedMB - (engine?.mb ?? 0));
+  const guardProcMB = Array.isArray(processes)
+    ? processes.reduce((acc, p) => {
+        if (!p || p.pid === engine?.pid) return acc;
+        if (typeof p.name === "string" && /streamline-guard/i.test(p.name)) {
+          const mb = finite(p.vramMB);
+          if (mb != null && mb > 0) return acc + mb;
+        }
+        return acc;
+      }, 0)
+    : 0;
+  const remainingGpuMB = Math.max(0, gpuUsedMB - (engine?.mb ?? 0));
+  const guardMB = Math.min(guardProcMB, remainingGpuMB);
+  const otherMB = Math.max(0, remainingGpuMB - guardMB);
 
   const segments: VramSegment[] = [];
   if (engine) segments.push({ key: "engine", mb: engine.mb });
   if (systemMB != null) segments.push({ key: "system", mb: systemMB });
+  if (guardMB > 0) segments.push({ key: "guard", mb: guardMB });
   segments.push({ key: engine ? "other" : wholeGpuIsModel ? "engine" : "gpu", mb: otherMB });
 
   const ep = engine ? ctx.endpoint ?? null : null;
@@ -309,6 +324,7 @@ export function computeVramBreakdown(
     tone: headroomTone(freeMB, ctx.model),
     engine,
     systemMB,
+    guardMB,
     otherMB,
     kv,
   };
@@ -317,6 +333,7 @@ export function computeVramBreakdown(
 export const SEGMENT_LABELS: Readonly<Record<VramSegmentKey, string>> = Object.freeze({
   engine: "Model",
   system: "System",
+  guard: "Nemotron",
   other: "Other",
   gpu: "GPU",
 });

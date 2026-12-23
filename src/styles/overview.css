@@ -387,6 +387,41 @@
 .ov .ov-modelrow--empty {
   visibility: hidden;
 }
+.ov .ov-modelrow--guard {
+  position: relative;
+  z-index: 2;
+  text-decoration: none;
+  border-color: color-mix(in srgb, var(--color-success) 32%, var(--color-border));
+  background: linear-gradient(
+    100deg,
+    color-mix(in srgb, var(--color-success) 14%, transparent),
+    color-mix(in srgb, var(--color-success) 4%, transparent) 70%
+  );
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.ov .ov-modelrow--guard:hover {
+  border-color: color-mix(in srgb, var(--color-success) 65%, var(--color-border));
+}
+.ov .ov-modelrow--guard-off {
+  border-color: color-mix(in srgb, var(--color-danger) 35%, var(--color-border));
+  background: color-mix(in srgb, var(--color-danger) 8%, transparent);
+}
+.ov .ov-modelrow__dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--color-success);
+  box-shadow: 0 0 6px var(--color-success);
+}
+.ov .ov-modelrow__dot--off {
+  background: var(--color-danger);
+  box-shadow: none;
+}
+.ov .ov-modelrow__ctx--block {
+  color: #fca5a5;
+  background: color-mix(in srgb, var(--color-danger) 20%, transparent);
+}
 .ov .ov-modelrow code {
   min-width: 0;
   flex: 1;

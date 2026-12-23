@@ -191,7 +191,7 @@ export function kioskCard(
       free: tr("kiosk.free", { value: formatMb(breakdown.freeMB) }),
       tone: breakdown.tone,
       segments: breakdown.segments.map((x) => ({ key: x.key, pct: Math.min(100, (x.mb / breakdown.totalMB) * 100) })),
-      legend: legendItems(breakdown).filter((x): x is { key: VramSegmentKey; label: string; gb: string } => x.key !== "free").map((x) => ({ ...x, label: tr(x.key === "engine" ? "kiosk.model" : x.key === "system" ? "kiosk.system" : x.key === "other" ? "kiosk.other" : "kiosk.gpu") })),
+      legend: legendItems(breakdown).filter((x): x is { key: VramSegmentKey; label: string; gb: string } => x.key !== "free").map((x) => ({ ...x, label: x.key === "guard" ? "Nemotron" : tr(x.key === "engine" ? "kiosk.model" : x.key === "system" ? "kiosk.system" : x.key === "other" ? "kiosk.other" : "kiosk.gpu") })),
       ram,
     };
     // On a Mac the collector reports the whole pool's use as GPU use (the same figure as RAM in use,

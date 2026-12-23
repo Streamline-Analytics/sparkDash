@@ -121,11 +121,23 @@ function UnitTrace({ traces }: { traces: KioskTraces | undefined }) {
   return <KioskTrace series={series} className="kiosk-card__trace" caption={caption} />;
 }
 
-function Stat({ label, value, unit, live = false }: { label: string; value: string; unit?: string; live?: boolean }) {
+function Stat({
+  label,
+  value,
+  unit,
+  live = false,
+  tone,
+}: {
+  label: string;
+  value: string;
+  unit?: string;
+  live?: boolean;
+  tone?: "good" | "bad";
+}) {
   return (
     <div className="kiosk-stat">
       <span className="kiosk-stat__label">{label}</span>
-      <span className={`kiosk-stat__value${live ? " is-live" : ""}`}>
+      <span className={`kiosk-stat__value${live ? " is-live" : ""}${tone === "good" ? " is-good" : tone === "bad" ? " is-bad" : ""}`}>
         {value}
         {unit ? <small>{unit}</small> : null}
       </span>
@@ -218,7 +230,80 @@ const KioskCardView = memo(function KioskCardView({
                   <Stat label={t("kiosk.prefill")} value={c.rates.prefill} unit={c.rates.prefill === t("kiosk.prefilling") ? undefined : t("kiosk.tokPerSec")} />
                 </>
               ) : null}
+              {spark.guardMonitoring ? (() => {
+                const g = spark.metrics.guard;
+                if (!g || !g.available) {
+                  return (
+                    <>
+                      <Stat label="NEMOTRON" value="OFF" tone="bad" />
+                      <Stat label="GUARD" value="—" />
+                    </>
+                  );
+                }
+                const blk = g.scanBlock ?? 0;
+                const reqs = g.requestsTotal ?? 0;
+                const lat = g.avgLatencyMs != null && g.avgLatencyMs > 0 ? String(Math.round(g.avgLatencyMs)) : null;
+                const vramGb = g.vramWeightsMB != null && g.vramScratchMB != null
+                  ? ((g.vramWeightsMB + g.vramScratchMB) / 1024).toFixed(1)
+                  : null;
+                return (
+                  <>
+                    <Stat
+                      label="NEMO GUARD"
+                      value={blk > 0 ? `${blk}` : `${reqs}`}
+                      unit={blk > 0 ? " blk" : " scans"}
+                      tone={blk > 0 ? "bad" : "good"}
+                    />
+                    <Stat
+                      label={lat ? "GUARD LAT" : "NEMO VRAM"}
+                      value={lat ?? vramGb ?? "—"}
+                      unit={lat ? " ms" : vramGb ? " GB" : undefined}
+                    />
+                  </>
+                );
+              })() : null}
             </div>
+            {spark.guardMonitoring ? (() => {
+              const g = spark.metrics.guard;
+              const gPort = g?.port ?? spark.guardPort ?? 18960;
+              const tsDns = spark.metrics.tailscale?.dnsName?.replace(/\.$/, "");
+              const gHost = spark.metrics.tailscale?.tailscaleIp || spark.lanIp;
+              const dashUrl = tsDns ? `https://${tsDns}:8443/dashboard` : gHost ? `http://${gHost}:${gPort}/dashboard` : null;
+              const label = g?.model && !/nemotron-3\.5-decision-8b/i.test(g.model)
+                ? g.model
+                : "Nemotron-3.5-Decision-8B";
+              if (!g || !g.available) {
+                return (
+                  <div className="kiosk-guard is-off">
+                    <span className="kiosk-guard__dot" aria-hidden />
+                    <code className="kiosk-guard__name">{label}</code>
+                    <span className="kiosk-guard__meta">offline</span>
+                  </div>
+                );
+              }
+              const vramGb = g.vramWeightsMB != null && g.vramScratchMB != null
+                ? `${((g.vramWeightsMB + g.vramScratchMB) / 1024).toFixed(1)} GB`
+                : null;
+              const blk = g.scanBlock ?? 0;
+              const reqs = g.requestsTotal ?? 0;
+              const lat = g.avgLatencyMs != null && g.avgLatencyMs > 0 ? `${Math.round(g.avgLatencyMs)}ms` : null;
+              const meta = [vramGb, `${reqs} scans`, lat].filter(Boolean).join(" · ");
+              const inner = (
+                <>
+                  <span className="kiosk-guard__dot" aria-hidden />
+                  <code className="kiosk-guard__name">{label}</code>
+                  {blk > 0 ? <span className="kiosk-guard__blk">{blk} blocked</span> : null}
+                  {meta ? <span className="kiosk-guard__meta">{meta}</span> : null}
+                </>
+              );
+              return dashUrl ? (
+                <a href={dashUrl} target="_blank" rel="noopener noreferrer" className="kiosk-guard">
+                  {inner}
+                </a>
+              ) : (
+                <div className="kiosk-guard">{inner}</div>
+              );
+            })() : null}
             <UnitTrace traces={traces} />
           </>
         )}

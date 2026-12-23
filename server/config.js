@@ -211,6 +211,10 @@ const PORT = parseInt(process.env.PORT || "5555", 10);
 const LLM_PORT = parseInt(process.env.LLM_PORT || "8888", 10);
 /** Default ComfyUI HTTP port. */
 const COMFY_PORT = parseInt(process.env.COMFY_PORT || "8188", 10);
+/** Default streamline-guard (Nemotron) HTTP port. */
+const GUARD_PORT = parseInt(process.env.GUARD_PORT || "18960", 10);
+const GUARD_PROBE_TIMEOUT_MS = parseInt(process.env.GUARD_PROBE_TIMEOUT_MS || "2500", 10);
+const POLL_INTERVAL_GUARD = parseInt(process.env.POLL_INTERVAL_GUARD || "5000", 10);
 
 // ─── DGX Spark constants ────────────────────────────────
 const DGX_SPARK = {
@@ -297,6 +301,9 @@ export {
   PORT,
   LLM_PORT,
   COMFY_PORT,
+  GUARD_PORT,
+  GUARD_PROBE_TIMEOUT_MS,
+  POLL_INTERVAL_GUARD,
   DGX_SPARK,
   UNIT_CONVERSION,
   HARDWARE_DEFAULTS,

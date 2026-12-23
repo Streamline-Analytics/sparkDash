@@ -13,6 +13,7 @@ import { StoragePanel } from "./StoragePanel";
 import { NetworkPanel } from "./NetworkPanel";
 import { TailscalePanel } from "./TailscalePanel";
 import { AtticPanel } from "./AtticPanel";
+import { GuardPanel } from "./GuardPanel";
 import { LlmPanel } from "./LlmPanel";
 import { ComfyPanel } from "./ComfyPanel";
 import { RuntimesPanel } from "../ui/RuntimeChips";
@@ -145,6 +146,7 @@ export function SparkPage({
   const comfyOn = Boolean(spark.comfyMonitoring);
   const tailscaleOn = Boolean(spark.tailscaleMonitoring);
   const atticOn = Boolean(spark.atticMonitoring);
+  const guardOn = Boolean(spark.guardMonitoring);
   const showServices = llmOn || comfyOn;
   // Everything on one page: hardware and services together (no sub-tabs).
   const view: SparkView = showServices ? "all" : "resources";
@@ -376,6 +378,20 @@ export function SparkPage({
             {atticOn && (
               <Item order={9}>
                 <AtticPanel attic={metrics.attic ?? null} />
+              </Item>
+            )}
+            {guardOn && (
+              <Item order={9}>
+                <GuardPanel
+                  guard={metrics.guard ?? null}
+                  dashboardUrl={
+                    metrics.tailscale?.dnsName
+                      ? `https://${metrics.tailscale.dnsName.replace(/\.$/, "")}:8443/dashboard`
+                      : (metrics.tailscale?.tailscaleIp || spark.lanIp)
+                        ? `http://${metrics.tailscale?.tailscaleIp || spark.lanIp}:${metrics.guard?.port ?? spark.guardPort ?? 18960}/dashboard`
+                        : null
+                  }
+                />
               </Item>
             )}
           </div>

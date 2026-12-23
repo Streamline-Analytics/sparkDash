@@ -91,6 +91,10 @@ export interface SparkConfig {
   comfyMonitoring?: boolean;
   /** ComfyUI HTTP port (default 8188). */
   comfyPort?: number;
+  /** Probe streamline-guard (Nemotron) sidecar (default false; all roles). */
+  guardMonitoring?: boolean;
+  /** streamline-guard HTTP port (default 18960). */
+  guardPort?: number;
   /**
    * Opt-in: Hermes Agent CLI (nousresearch/hermes-agent) is installed on this
    * machine. When enabled, sparkDash checks for Hermes updates and can run
@@ -872,6 +876,24 @@ export interface TailscaleMetrics {
 }
 
 /** attic.service's state on the unit; nulls when systemd could not be asked. */
+export interface GuardMetrics {
+  available: boolean;
+  port: number;
+  engine?: string;
+  model?: string;
+  maxSeqLen?: number | null;
+  vramWeightsMB?: number | null;
+  vramScratchMB?: number | null;
+  vramFreeMB?: number | null;
+  requestsTotal?: number;
+  scanSafe?: number;
+  scanFlag?: number;
+  scanBlock?: number;
+  avgLatencyMs?: number | null;
+  uptimeSecs?: number | null;
+  error?: string | null;
+}
+
 export interface AtticUnit {
   /** false: not installed. */
   present: boolean | null;
@@ -952,6 +974,8 @@ export interface SparkMetrics {
   residentModels?: Array<{ modelId: string; container: string }>;
   /** ComfyUI probe result when monitoring is enabled; null when off or not yet polled. */
   comfy?: ComfyMetrics | null;
+  /** streamline-guard (Nemotron) sidecar probe when enabled; null when off. */
+  guard?: GuardMetrics | null;
   /** Tailnet probe result when monitoring is enabled; null when off or not yet polled. */
   tailscale?: TailscaleMetrics | null;
   /** Display-carveout probe result when monitoring is enabled; null when off or not yet polled. */
@@ -1110,6 +1134,10 @@ export interface SparkSnapshot {
   comfyMonitoring?: boolean;
   /** ComfyUI HTTP port (default 8188) */
   comfyPort?: number;
+  /** Whether streamline-guard (Nemotron) is probed (opt-in; all roles) */
+  guardMonitoring?: boolean;
+  /** streamline-guard HTTP port (default 18960) */
+  guardPort?: number;
   /** Whether tailnet presence is probed (opt-in; all roles) */
   tailscaleMonitoring?: boolean;
   /** Whether the display carveout is probed (opt-in; Linux Sparks) */

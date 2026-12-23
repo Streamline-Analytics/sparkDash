@@ -31,6 +31,12 @@ function toF(c: number): number {
   return Math.round((c * 9) / 5 + 32);
 }
 
+function formatGuardModel(raw?: string): string {
+  if (!raw) return "Nemotron-3.5-Decision-8B";
+  if (/nemotron-3\.5-decision-8b/i.test(raw)) return "Nemotron-3.5-Decision-8B";
+  return raw;
+}
+
 function fmtStorage(mb: number, unit: boolean): string {
   const val = mb >= 1024 ? mb / 1024 : mb;
   const label = mb >= 1024 ? "GB" : "MB";
@@ -632,6 +638,59 @@ function SparkCardImpl({
               <span className="ov-modelrow__ctx">{t("card.loaded")}</span>
             </div>
           ))}
+          {online && spark.guardMonitoring && (() => {
+            const g = spark.metrics.guard;
+            const gPort = g?.port ?? spark.guardPort ?? 18960;
+            const tsDns = spark.metrics.tailscale?.dnsName?.replace(/\.$/, "");
+            const gHost = spark.metrics.tailscale?.tailscaleIp || spark.lanIp;
+            const dashUrl = tsDns ? `https://${tsDns}:8443/dashboard` : gHost ? `http://${gHost}:${gPort}/dashboard` : null;
+            if (!g || !g.available) {
+              return (
+                <div className="ov-modelrow ov-modelrow--guard ov-modelrow--guard-off" title={g?.error ?? "streamline-guard unreachable"}>
+                  <i className="ov-modelrow__dot ov-modelrow__dot--off" aria-hidden />
+                  <code>Nemotron-3.5-Decision-8B</code>
+                  <span className="ov-modelrow__ctx">offline</span>
+                </div>
+              );
+            }
+            const totalGb = g.vramWeightsMB != null && g.vramScratchMB != null
+              ? `${((g.vramWeightsMB + g.vramScratchMB) / 1024).toFixed(1)} GB`
+              : null;
+            const blk = g.scanBlock ?? 0;
+            const reqs = g.requestsTotal ?? 0;
+            const lat = g.avgLatencyMs != null && g.avgLatencyMs > 0 ? `${Math.round(g.avgLatencyMs)}ms` : null;
+            const tip = [
+              `${g.engine ?? "streamline-guard"} (${g.model ?? "nemotron-3.5-decision-8b-nvfp4"})`,
+              totalGb ? `VRAM ${totalGb}` : null,
+              `${reqs} scans · ${blk} blocked · ${g.scanFlag ?? 0} flagged`,
+              lat ? `avg ${lat}` : null,
+              dashUrl ? "Click to open Guard Dashboard" : null,
+            ].filter(Boolean).join(" · ");
+            const inner = (
+              <>
+                <i className="ov-modelrow__dot" aria-hidden />
+                <code>{formatGuardModel(g.model)}</code>
+                {blk > 0 ? <span className="ov-modelrow__ctx ov-modelrow__ctx--block">{blk} blk</span> : null}
+                {totalGb ? <span className="ov-modelrow__ctx">{totalGb}{lat ? ` · ${lat}` : ""}</span> : null}
+              </>
+            );
+            return dashUrl ? (
+              <a
+                href={dashUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="ov-modelrow ov-modelrow--guard"
+                title={tip}
+                onClick={(e) => e.stopPropagation()}
+              >
+                {inner}
+              </a>
+            ) : (
+              <div className="ov-modelrow ov-modelrow--guard" title={tip}>
+                {inner}
+              </div>
+            );
+          })()}
         </>
       )}
 

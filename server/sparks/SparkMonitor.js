@@ -8,6 +8,7 @@ import { MacSystemCollector } from "../collectors/MacSystemCollector.js";
 import { MacAgentCollector } from "../collectors/MacAgentCollector.js";
 import { LlmProbe } from "../collectors/LlmProbe.js";
 import { ComfyProbe } from "../collectors/ComfyProbe.js";
+import { GuardProbe } from "../collectors/GuardProbe.js";
 import { HermesProbe } from "../collectors/HermesProbe.js";
 import { TailscaleProbe } from "../collectors/TailscaleProbe.js";
 import { AtticProbe } from "../collectors/AtticProbe.js";
@@ -27,6 +28,8 @@ import {
   POLL_INTERVAL_ATTIC,
   LLM_PORT,
   COMFY_PORT,
+  GUARD_PORT,
+  POLL_INTERVAL_GUARD,
   HOST_PATHS,
   resolveFastPollIntervals,
 } from "../config.js";
@@ -169,6 +172,11 @@ export class SparkMonitor {
       ? new ComfyProbe(spark, this._comfyPort(spark))
       : null;
 
+    /** @type {GuardProbe | null} */
+    this.guardProbe = this._guardMonitoringEnabled(spark)
+      ? new GuardProbe(spark, this._guardPort(spark))
+      : null;
+
     /** @type {TailscaleProbe | null} */
     this.tailscaleProbe = this._tailscaleMonitoringEnabled(spark)
       ? new TailscaleProbe(spark)
@@ -224,6 +232,7 @@ export class SparkMonitor {
       llm: [],
       residentModels: [],
       comfy: null,
+      guard: null,
       tailscale: null,
       /** Mac-agent units only: detected model runtimes + what it could not read. */
       runtimes: null,
@@ -260,6 +269,8 @@ export class SparkMonitor {
     /** @type {ReturnType<typeof setInterval> | null} */
     this._comfyIntervalId = null;
     /** @type {ReturnType<typeof setInterval> | null} */
+    this._guardIntervalId = null;
+    /** @type {ReturnType<typeof setInterval> | null} */
     this._hermesIntervalId = null;
     /** @type {ReturnType<typeof setInterval> | null} */
     this._tailscaleIntervalId = null;
@@ -283,6 +294,8 @@ export class SparkMonitor {
     const wasLlm = this._llmMonitoringEnabled(this.spark);
     const wasComfy = this._comfyMonitoringEnabled(this.spark);
     const prevComfyPort = this._comfyPort(this.spark);
+    const wasGuard = this._guardMonitoringEnabled(this.spark);
+    const prevGuardPort = this._guardPort(this.spark);
     const wasHermes = this._hermesMonitoringEnabled(this.spark);
     const wasTailscale = this._tailscaleMonitoringEnabled(this.spark);
     const wasAttic = this._atticMonitoringEnabled(this.spark);
@@ -354,6 +367,26 @@ export class SparkMonitor {
       this._metrics.comfy = null;
     }
 
+    // streamline-guard probe — create / update / clear
+    if (this._guardMonitoringEnabled()) {
+      const gport = this._guardPort();
+      if (this.guardProbe) {
+        this.guardProbe.setTarget(spark, gport);
+      } else {
+        this.guardProbe = new GuardProbe(spark, gport);
+      }
+    } else {
+      if (this.guardProbe) {
+        try {
+          this.guardProbe.dispose();
+        } catch {
+          /* ignore */
+        }
+      }
+      this.guardProbe = null;
+      this._metrics.guard = null;
+    }
+
     // Tailscale probe — create / update / clear
     if (this._tailscaleMonitoringEnabled()) {
       if (this.tailscaleProbe) {
@@ -402,6 +435,11 @@ export class SparkMonitor {
     const comfyPortChanged = comfyOn && prevComfyPort !== this._comfyPort();
     if (this._running && (wasComfy !== comfyOn || comfyPortChanged)) {
       this._restartComfyPollInterval();
+    }
+    const guardOn = this._guardMonitoringEnabled();
+    const guardPortChanged = guardOn && prevGuardPort !== this._guardPort();
+    if (this._running && (wasGuard !== guardOn || guardPortChanged)) {
+      this._restartGuardPollInterval();
     }
     if (this._running && wasTailscale !== this._tailscaleMonitoringEnabled()) {
       this._restartTailscalePollInterval();
@@ -530,6 +568,29 @@ export class SparkMonitor {
     if (this._comfyMonitoringEnabled() && this._running) {
       this._comfyIntervalId = this._armDomainTimer("comfy");
       void this._pollDomain("comfy");
+    }
+  }
+
+  _guardMonitoringEnabled(spark = this.spark) {
+    return Boolean(spark?.guardMonitoring);
+  }
+
+  _guardPort(spark = this.spark) {
+    const n = Number(spark?.guardPort);
+    if (Number.isInteger(n) && n >= 1 && n <= 65535) return n;
+    return GUARD_PORT;
+  }
+
+  _restartGuardPollInterval() {
+    if (this._guardIntervalId != null) {
+      clearInterval(this._guardIntervalId);
+      this._intervals = this._intervals.filter((id) => id !== this._guardIntervalId);
+      this._guardIntervalId = null;
+    }
+    if (this._guardMonitoringEnabled() && this._running) {
+      this._guardIntervalId = setInterval(() => this._pollDomain("guard"), POLL_INTERVAL_GUARD);
+      this._intervals.push(this._guardIntervalId);
+      void this._pollDomain("guard");
     }
   }
 
@@ -727,6 +788,7 @@ export class SparkMonitor {
     this._domainTimers = {};
     this._llmIntervalId = null;
     this._comfyIntervalId = null;
+    this._guardIntervalId = null;
     this._hermesIntervalId = null;
     this._tailscaleIntervalId = null;
     this._runtimesIntervalId = null;
@@ -746,6 +808,13 @@ export class SparkMonitor {
         /* ignore */
       }
     }
+    if (this.guardProbe) {
+      try {
+        this.guardProbe.dispose();
+      } catch {
+        /* ignore */
+      }
+    }
     console.log(`[SparkMonitor] ${this.spark.id} stopped`);
   }
 
@@ -753,6 +822,7 @@ export class SparkMonitor {
   snapshot() {
     const ports = this._llmMonitoringEnabled() ? this._llmPorts() : [];
     const comfyOn = this._comfyMonitoringEnabled();
+    const guardOn = this._guardMonitoringEnabled();
     const tailscaleOn = this._tailscaleMonitoringEnabled();
     const atticOn = this._atticMonitoringEnabled();
     return {
@@ -787,6 +857,8 @@ export class SparkMonitor {
             .filter((n) => Number.isInteger(n)),
       comfyMonitoring: comfyOn,
       comfyPort: this._comfyPort(),
+      guardMonitoring: guardOn,
+      guardPort: this._guardPort(),
       tailscaleMonitoring: tailscaleOn,
       atticMonitoring: atticOn,
       hermes: this._hermes,
@@ -809,6 +881,7 @@ export class SparkMonitor {
         agentOnline: this._metrics.agentOnline ?? null,
         residentModels: this._metrics.residentModels,
         comfy: comfyOn ? this._metrics.comfy : null,
+        guard: guardOn ? this._metrics.guard : null,
         tailscale: tailscaleOn ? this._metrics.tailscale : null,
         attic: atticOn ? this._metrics.attic : null,
       },
@@ -1121,6 +1194,7 @@ export class SparkMonitor {
       this._pollDomain("runtimes"),
       this._pollDomain("llm"),
       this._pollDomain("comfy"),
+      this._pollDomain("guard"),
       this._pollDomain("hermes"),
       this._pollDomain("tailscale"),
       this._pollDomain("attic"),
@@ -1137,7 +1211,7 @@ export class SparkMonitor {
     // read /proc and /sys and are cheap and honest about partial failures).
     // HTTP-only probes (LLM, ComfyUI) do not use SSH, so a failed SSH liveness
     // check must not freeze them: the engine may be reachable on its own.
-    const sshBacked = domain !== "llm" && domain !== "comfy";
+    const sshBacked = domain !== "llm" && domain !== "comfy" && domain !== "guard";
     if (sshBacked && !this.spark.isLocal && !this.online) {
       if (!this._pollsPaused) {
         this._pollsPaused = true;
@@ -1159,6 +1233,7 @@ export class SparkMonitor {
     // monitoring is on (never workers) and that are remote Linux hosts.
     if (domain === "residentModels" && !this._residentModelsEnabled()) return;
     if (domain === "comfy" && !this._comfyMonitoringEnabled()) return;
+    if (domain === "guard" && !this._guardMonitoringEnabled()) return;
     if (domain === "hermes" && !this._hermesMonitoringEnabled()) return;
     if (domain === "tailscale" && !this._tailscaleMonitoringEnabled()) return;
     // Only agent-backed units can report runtimes / declared gaps.
@@ -1210,6 +1285,9 @@ export class SparkMonitor {
           break;
         case "comfy":
           result = this.comfyProbe ? await this.comfyProbe.probe() : null;
+          break;
+        case "guard":
+          result = this.guardProbe ? await this.guardProbe.probe() : null;
           break;
         case "tailscale":
           result = this.tailscaleProbe ? await this.tailscaleProbe.probe() : null;
@@ -1287,6 +1365,9 @@ export class SparkMonitor {
           break;
         case "comfy":
           this._metrics.comfy = result;
+          break;
+        case "guard":
+          this._metrics.guard = result;
           break;
         case "tailscale":
           this._metrics.tailscale = result;
